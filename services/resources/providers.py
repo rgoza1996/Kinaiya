@@ -8,7 +8,11 @@ from pathlib import Path
 from packages.contracts.agent_tools import agent_export_scope
 from packages.providers.completion_budget import PreparedComplete
 from packages.providers.pre_generation import PreGenerationUnavailable
-from packages.providers.prompt_budget import PromptCountUnavailable, PromptTokenCount
+from packages.providers.prompt_budget import (
+    PromptCountUnavailable,
+    PromptTokenCount,
+    endpoint_checks_context,
+)
 from packages.providers.text import ProviderCleanupError, ProviderError, ScriptedProvider
 from services.resources.state import read_record
 
@@ -125,6 +129,11 @@ class ResourceBoundProvider:
         ):
             raise ProviderError("Local Decisions inference is paused for resource coordination")
         return state
+
+    @property
+    def endpoint_checks_context(self):
+        # Converse only: Agent must still have an exact count for every request.
+        return self.role == "converse" and endpoint_checks_context(self.provider)
 
     async def measure_prompt(self, messages):
         try:

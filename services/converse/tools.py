@@ -19,6 +19,7 @@ from packages.providers.chat_tools import (
     supports_chat_tools,
 )
 from packages.providers.disclosure import combine_scopes, scope_allowed
+from packages.providers.prompt_budget import endpoint_checks_context
 from packages.providers.text import ProviderRefusal
 from services.converse.context_budget import ContextBudgetBuilder, ContextBudgetOverflow
 from services.converse.intent import ConverseIntent
@@ -209,6 +210,8 @@ class ToolTurn:
 
     async def _measured(self, messages):
         await self.check()
+        if endpoint_checks_context(self.provider):
+            return  # The endpoint refuses a request that does not fit.
         measure = getattr(self.provider, "measure_prompt", None)
         if callable(measure) and not (await measure(messages)).fits:
             raise ContextBudgetOverflow()

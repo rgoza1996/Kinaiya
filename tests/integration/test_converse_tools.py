@@ -106,7 +106,7 @@ class Chat:
             )
         )
 
-    async def say(self, text):
+    async def say(self, text, scope="local_only"):
         s = self.session
         controller = WindowConverseController(self.runtime)
         source = await controller.ingest(
@@ -120,6 +120,7 @@ class Chat:
                 start_ms=0,
                 end_ms=1000,
                 user_speaking=False,
+                content_scope=scope,
             )
         )
         decision = WindowDecision(

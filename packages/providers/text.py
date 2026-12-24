@@ -639,7 +639,7 @@ class _CompatibleStreamEvent:
 
 
 async def _iter_compatible_events(
-    response, assembler=None
+    response, assembler=None, *, trailing_usage_choice=False
 ) -> AsyncIterator[_CompatibleStreamEvent]:
     total = events = out_bytes = data_bytes = 0
     line_buf, data_lines = bytearray(), []
@@ -663,6 +663,14 @@ async def _iter_compatible_events(
             return _CompatibleStreamEvent(assembled, None, False)
         choice = _compatible_choice(payload)
         if seen_stop:
+            # OpenRouter may put its final usage report on an empty choice.
+            if (
+                trailing_usage_choice
+                and isinstance(payload.get("usage"), dict)
+                and choice.get("finish_reason") in {None, "stop", "tool_calls"}
+                and not _compatible_content(choice.get("delta"))
+            ):
+                return _CompatibleStreamEvent(assembled, None, False)
             raise _refusal("choice after stop")
         if any(choice.get(key) is not None for key in ("tool_calls", "function_call", "refusal")):
             raise _refusal("unsupported tool output or refusal")
@@ -745,10 +753,12 @@ async def _iter_compatible_events(
         raise _refusal("incomplete stream")
 
 
-async def _iter_compatible_stream(response) -> AsyncIterator[str]:
+async def _iter_compatible_stream(response, *, trailing_usage_choice=False) -> AsyncIterator[str]:
     """Yield text, then one `ChatToolCalls` if this reply offered tools and got a request."""
     assembler = ToolCallAssembler() if offered_tools() is not None else None
-    async for event in _iter_compatible_events(response, assembler):
+    async for event in _iter_compatible_events(
+        response, assembler, trailing_usage_choice=trailing_usage_choice
+    ):
         if event.text:
             yield event.text
     if assembler is not None and assembler.parts:
@@ -761,6 +771,7 @@ async def _iter_compatible_stream(response) -> AsyncIterator[str]:
 
 class CompatibleTextProvider:
     chat_tools = True
+    trailing_usage_choice = False
 
     def __init__(
         self,
@@ -824,6 +835,9 @@ class CompatibleTextProvider:
             body["tool_choice"] = offered.choice
         return body
 
+    async def _http_refusal(self, response):
+        return ProviderError(f"Provider HTTP {response.status_code}")
+
     async def complete(self, messages):
         from packages.providers.decision_capture import (
             capture_error_response,
@@ -874,9 +888,11 @@ class CompatibleTextProvider:
                 if _http_cleanup_owned.get():
                     response.stream = _OwnedHTTPStream(response.stream)
                 if not response.is_success:
-                    raise ProviderError(f"Provider HTTP {response.status_code}")
+                    raise await self._http_refusal(response)
                 _reject_compressed_response(response)
-                async for text in _iter_compatible_stream(response):
+                async for text in _iter_compatible_stream(
+                    response, trailing_usage_choice=self.trailing_usage_choice
+                ):
                     yield text
         except httpx.HTTPError as exc:
             raise ProviderError("Compatible provider transport failure") from exc

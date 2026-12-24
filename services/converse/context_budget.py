@@ -13,7 +13,11 @@ from packages.contracts.context import (
     ContextQualificationRequest,
 )
 from packages.contracts.context_usage import ContextSelection
-from packages.providers.prompt_budget import PromptCountUnavailable, PromptTokenCount
+from packages.providers.prompt_budget import (
+    PromptCountUnavailable,
+    PromptTokenCount,
+    endpoint_checks_context,
+)
 from packages.providers.text import ProviderCleanupError, ProviderError
 from services.converse.delivery_context import window_context_projection
 
@@ -304,6 +308,9 @@ class ContextBudgetBuilder:
 
     async def build(self, pin=None, recall=None):
         """Keep a chronological suffix, dropping only whole oldest messages."""
+        if endpoint_checks_context(self.provider):
+            # No count exists to choose a suffix with, so nothing is dropped.
+            return await self.complete_unmeasured()
         protected = await self._measure(self._compile([], pin, recall))
         if not protected.measurement.fits:
             raise ContextBudgetOverflow()
@@ -333,10 +340,11 @@ class ContextBudgetBuilder:
         )
 
     async def complete_unmeasured(self):
-        """Retrieve the whole qualified history for native audio, or refuse.
+        """Retrieve the whole qualified history without a count, or refuse.
 
-        The external realtime protocol has no exact audio-token count method.
-        Its server must admit the complete request or return overflow. These
+        For native audio, whose realtime protocol has no exact audio-token count
+        method, and for text endpoints that check the prompt themselves (ADR
+        0116). The server must admit the complete request or return overflow. These
         native page/byte/deadline guards bound retrieval; they never select a
         last-N dialogue suffix or manufacture a measured context observation.
         Selected memory has a separate measurement contract and is not added.
@@ -353,6 +361,11 @@ class ContextBudgetBuilder:
 
     async def finalize(self, projection):
         """Refresh the selected request after memory fallback and before dispatch."""
+        if endpoint_checks_context(self.provider):
+            if self.check_extra is not None:
+                await self._await(self.check_extra())
+            self._check()
+            return projection
         measured = await self._measure(projection)
         prior, count = projection.measurement, measured.measurement
         if prior is None or (
