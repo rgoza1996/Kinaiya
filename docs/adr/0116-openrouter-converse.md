@@ -35,8 +35,28 @@ OpenRouter cannot count a prompt before generating, so:
 - **Tools:** the experimental switch (ADR 0115) works here. Whether a model can use
   tools depends on the model.
 
+## Preset
+
+The app sets this up in two steps under Models or Providers: paste a key, pick a
+model. The address and cloud permission of the profile are filled in.
+
+- **Model list:** `POST /v1/providers/openrouter/models` (owner only) names one saved
+  key by `{"credential": {"id", "generation"}}`. The host asks OpenRouter's
+  `/models/user` for the models that account may use, which also checks the key. The
+  address is fixed, no ambient proxy receives the key, and the reply is reduced to
+  bounded names, sizes, prices and tool support. It saves and selects nothing.
+- **Result:** `status` is `ok`, `key_rejected`, `forbidden`, `rate_limited`,
+  `unreachable` or `unavailable`. OpenRouter's own text is not passed on.
+- **Own key and profiles:** the preset uses the credential `openrouter-chat` and the
+  profiles `openrouter-chat` to `openrouter-chat-9`, so it cannot disturb OpenRouter
+  speech. Saving a profile retires its previous version, so the profile Converse uses
+  is never rewritten: a failed switch leaves the current model working.
+- **Reasoning:** `none`, or the model's own default when it refuses `none`.
+- **Privacy setting:** never changed by the preset. If it is local only, the panel
+  says that nothing will be sent and links to the setting.
+
 ## Proof limits
 
-Tests use synthetic HTTP. The compression setting was checked against OpenRouter's
+Tests use synthetic HTTP. The compression setting and the model list format were checked against OpenRouter's
 published documentation and its official SDK, version 1.5.288. No request has been
 sent to the real service.

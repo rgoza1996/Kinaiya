@@ -644,8 +644,11 @@ class ProviderChangeReceipt {
 }
 
 /// Reject duplicate fields, unsafe integer spellings and deep/oversized JSON.
-Object? providerJsonDecode(List<int> bytes, {int maxBytes = 256 * 1024}) =>
-    _JsonReader(bytes, maxBytes).read();
+Object? providerJsonDecode(
+  List<int> bytes, {
+  int maxBytes = 256 * 1024,
+  int maxItems = 64,
+}) => _JsonReader(bytes, maxBytes, maxItems).read();
 
 class _ConfidenceNumber {
   const _ConfidenceNumber(this.value);
@@ -653,11 +656,12 @@ class _ConfidenceNumber {
 }
 
 class _JsonReader {
-  _JsonReader(List<int> bytes, int maxBytes)
+  _JsonReader(List<int> bytes, int maxBytes, this.maxItems)
     : text = utf8.decode(bytes, allowMalformed: false) {
     if (bytes.length > maxBytes) _bad();
   }
   final String text;
+  final int maxItems;
   int at = 0, values = 0;
   void _space() {
     while (at < text.length && ' \n\r\t'.contains(text[at])) {
@@ -696,7 +700,7 @@ class _JsonReader {
   }
 
   Object? _value(int depth) {
-    if (depth > 16 || ++values > 8192) _bad();
+    if (depth > 16 || ++values > 128 * maxItems) _bad();
     _space();
     if (at >= text.length) _bad();
     final c = text[at];
@@ -735,7 +739,7 @@ class _JsonReader {
         return list;
       }
       while (true) {
-        if (list.length >= 64) _bad();
+        if (list.length >= maxItems) _bad();
         list.add(_value(depth + 1));
         _space();
         if (at >= text.length) _bad();

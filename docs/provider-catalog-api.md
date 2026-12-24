@@ -106,6 +106,11 @@ compares exact requests without publishing a guessable credential digest.
 The response says `status: catalog_saved`, saved revision, operation/key,
 non-secret result and `change_boundary: role_owner`. It is not active-role proof.
 
+`POST /v1/providers/openrouter/models` is the only catalog route that contacts a
+provider. It sends one saved key to OpenRouter's fixed address and returns the
+models that account may use, without saving or selecting anything
+([ADR 0116](adr/0116-openrouter-converse.md)).
+
 `GET /v1/providers/changes/{key}` returns that redacted historical receipt. `404`
 means no receipt is visible yet, not that a delayed POST failed. Because a GET
 receipt deliberately cannot prove secret-body equality, the owner UI reconciles

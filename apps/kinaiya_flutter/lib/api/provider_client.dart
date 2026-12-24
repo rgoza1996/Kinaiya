@@ -1,4 +1,4 @@
-/// Independently owned bounded provider HTTP. No discovery or automatic retry.
+/// Independently owned bounded provider HTTP. No automatic discovery or retry.
 library;
 
 import 'dart:async';
@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 
 import '../config/connection.dart';
 import '../config/service_root.dart';
+import 'openrouter_setup.dart';
 import 'provider_settings.dart';
 
 class ProviderFailure implements Exception {
@@ -172,12 +173,26 @@ class ProviderApi {
     );
   }
 
+  /// Asks the host to contact OpenRouter with one saved key. Changes nothing.
+  Future<OpenRouterModelList> openRouterModels(
+    ProviderCredentialBinding credential,
+  ) => _request(
+    'POST',
+    '/v1/providers/openrouter/models',
+    {'credential': credential.toJson()},
+    OpenRouterModelList.fromJson,
+    timeout: const Duration(seconds: 25),
+    maxItems: OpenRouterModelList.limit,
+  );
+
   Future<T> _request<T>(
     String method,
     String path,
     Map<String, Object?>? body,
-    T Function(Object?) decode,
-  ) async {
+    T Function(Object?) decode, {
+    Duration? timeout,
+    int maxItems = 64,
+  }) async {
     final write = method == 'POST';
     if (_closed || _owners.length >= 4) {
       throw const ProviderFailure('Provider transport is busy or closed');
@@ -213,8 +228,8 @@ class ProviderApi {
       owned.onSettled = () {
         if (owned.settled) _owners.remove(owned);
       };
-      final raw = await owned.read(request).timeout(requestTimeout);
-      result = decode(providerJsonDecode(raw));
+      final raw = await owned.read(request).timeout(timeout ?? requestTimeout);
+      result = decode(providerJsonDecode(raw, maxItems: maxItems));
     } on _StatusFailure catch (error) {
       failure = ProviderFailure(
         'Provider request was refused',

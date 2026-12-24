@@ -51,7 +51,7 @@ const settingsEntries = <SettingsEntry>[
     title: 'Models & conversation',
     description: 'Inspect host models and choose the optional Converse view.',
     keywords:
-        'conversation stt tts decisions reasoning modalities setup llm model provider',
+        'conversation stt tts decisions reasoning modalities setup llm model provider openrouter cloud api key',
   ),
   SettingsEntry(
     action: SettingsAction.connection,

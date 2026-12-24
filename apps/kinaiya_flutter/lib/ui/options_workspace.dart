@@ -7,6 +7,7 @@ import '../api/agent_model_client.dart';
 import '../api/agent_runtime_settings.dart';
 import '../api/agent_workspace.dart';
 import '../api/client.dart';
+import '../api/models.dart' show ContentScope;
 import '../config/options_navigation.dart';
 import '../distribution/build_identity.dart';
 import '../distribution/release_panel.dart';
@@ -18,6 +19,7 @@ import 'converse_tools.dart';
 import 'design_tokens.dart';
 import 'mcp_settings.dart';
 import 'options_model_editor.dart';
+import 'options_openrouter.dart';
 import 'options_runtime_editor.dart';
 import 'options_subsystems.dart';
 import 'options_workspace_settings.dart';
@@ -61,6 +63,7 @@ class OptionsWorkspace extends StatefulWidget {
 }
 
 class _OptionsWorkspaceState extends State<OptionsWorkspace> {
+  int _openRouterChanges = 0;
   late OptionsPage _page;
   OptionsPage? _recentPage;
   String? _harness;
@@ -1255,6 +1258,34 @@ class _OptionsWorkspaceState extends State<OptionsWorkspace> {
     );
   }
 
+  Widget _openRouter() {
+    final owner = widget.state, client = widget.state.client;
+    final generation = owner.connectionGeneration;
+    bool current() =>
+        mounted &&
+        identical(widget.state, owner) &&
+        client != null &&
+        owner.ownsConnection(generation, client);
+    return OptionsOpenRouter(
+      key: ValueKey(('options-openrouter', client)),
+      providers: client?.providers,
+      converse: client?.converseModels,
+      active: current,
+      currentModel: owner.converseProvider?['model'] as String?,
+      cloudAllowed: owner.selectedContentScope != ContentScope.localOnly,
+      onOpenPrivacy: () => _select(OptionsPage.connection),
+      onInvalidate: () {
+        if (current()) owner.invalidateConverseInference();
+      },
+      onSettled: () async {
+        if (client == null || !owner.ownsConnection(generation, client)) return;
+        // The Converse model card below still shows the previous selection.
+        if (mounted) setState(() => _openRouterChanges++);
+        await owner.revalidateConverseInference(invalidate: false);
+      },
+    );
+  }
+
   Widget _modelDefaults() {
     final owner = widget.state, client = widget.state.client;
     final generation = owner.connectionGeneration;
@@ -1304,10 +1335,12 @@ class _OptionsWorkspaceState extends State<OptionsWorkspace> {
                 'Configure the primary model for each independent service owner.',
           ),
           const SizedBox(height: KinaiyaDesign.spaceSm),
+          _openRouter(),
+          const SizedBox(height: KinaiyaDesign.spaceSm),
           KeyedSubtree(
             key: const ValueKey('models-group-converse'),
             child: OptionsConverseModel(
-              key: ObjectKey(client),
+              key: ValueKey((client, _openRouterChanges)),
               api: client?.converseModels,
               active: current,
               onInvalidate: () {
@@ -1322,7 +1355,7 @@ class _OptionsWorkspaceState extends State<OptionsWorkspace> {
           ),
           const SizedBox(height: KinaiyaDesign.spaceSm),
           ConverseToolsSwitch(
-            key: ObjectKey(client?.converseModels),
+            key: ValueKey((client?.converseModels, _openRouterChanges)),
             client: client,
             active: current,
           ),
@@ -1732,6 +1765,8 @@ class _OptionsWorkspaceState extends State<OptionsWorkspace> {
     final client = widget.state.client;
     final generation = widget.state.connectionGeneration;
     return _scroll([
+      _openRouter(),
+      const SizedBox(height: KinaiyaDesign.spaceSm),
       OptionsProviderEditor(
         startNewProfile: _startNewProvider,
         onNewProfileStarted: () => _startNewProvider = false,
