@@ -11,3 +11,5 @@ Future<String?> readDeviceProof() => platform.readDeviceProof();
 
 Future<void> rememberDeviceProof(String proof) =>
     platform.rememberDeviceProof(proof);
+
+Future<void> forgetDeviceProof() => platform.forgetDeviceProof();

@@ -206,11 +206,19 @@ class SessionTokenManager:
     def issue_session_token(
         self,
         *,
-        host_generation: str,
+        host_generation: str | None,
         owner_epoch: int,
         owner_token_sha256: str,
         ttl_seconds: float = DEFAULT_SESSION_TTL_S,
+        device_id: str | None = None,
     ) -> dict[str, Any]:
+        """Issue a session bound to the web host generation, to a device, or to both.
+
+        A paired device outlives web host restarts, so its Session-issued tokens
+        carry no host generation and stay valid only while the device is active.
+        """
+        if host_generation is None and device_id is None:
+            raise ValueError("A session needs a host generation or a device")
         now = float(self.clock())
         expires_at = now + float(ttl_seconds)
         raw_token = SESSION_TOKEN_PREFIX + secrets.token_urlsafe(36)
@@ -221,7 +229,7 @@ class SessionTokenManager:
             existing = _read_private_json(self.sessions_path, label="Owner session store")
             sessions = list(existing.get("sessions", []))
         except FileNotFoundError:
-            sessions = []
+            existing, sessions = {}, []
 
         # Prune expired or superseded sessions so the store stays bounded.
         active_sessions = [
@@ -231,10 +239,26 @@ class SessionTokenManager:
             and not s.get("revoked", False)
             and isinstance(s.get("expires_at"), (int, float))
             and float(s["expires_at"]) > now
-            and s.get("host_generation") == host_generation
+            and (
+                s.get("host_generation") is None
+                or host_generation is None
+                or s.get("host_generation") == host_generation
+            )
             and s.get("owner_epoch") == owner_epoch
             and s.get("owner_token_sha256") == owner_token_sha256
-        ][-31:]
+        ]
+        if host_generation is None:
+            # Frequent app restarts must not evict other devices' sessions.
+            own = [
+                s
+                for s in active_sessions
+                if s.get("host_generation") is None and s.get("device_id") == device_id
+            ]
+            superseded = {s["token_sha256"] for s in own[:-3]}
+            active_sessions = [
+                s for s in active_sessions if s.get("token_sha256") not in superseded
+            ]
+        active_sessions = active_sessions[-31:]
 
         active_sessions.append(
             {
@@ -247,13 +271,14 @@ class SessionTokenManager:
                 "issued_at": now,
                 "expires_at": expires_at,
                 "revoked": False,
+                "device_id": device_id,
             }
         )
         _write_private_json(
             self.sessions_path,
             {
                 "schema_version": 1,
-                "host_generation": host_generation,
+                "host_generation": host_generation or existing.get("host_generation"),
                 "owner_epoch": owner_epoch,
                 "sessions": active_sessions,
             },
@@ -283,7 +308,6 @@ class SessionTokenManager:
             raise LocalSignInDenied("Invalid scoped owner session token")
         try:
             cur_epoch, cur_owner_sha = self._current_owner_binding()
-            handoff = _read_private_json(self.handoff_path, label="Local owner handoff state")
             store = _read_private_json(self.sessions_path, label="Owner session store")
         except (OSError, PermissionError, ValueError) as exc:
             raise LocalSignInStale("Owner session state is unavailable or invalidated") from exc
@@ -294,12 +318,6 @@ class SessionTokenManager:
             cur_owner_sha, expected_owner_token_sha256
         ):
             raise LocalSignInStale("Owner credential was rotated")
-
-        active_host_gen = handoff.get("host_generation")
-        if not isinstance(active_host_gen, str) or not active_host_gen:
-            raise LocalSignInStale("Missing active host generation")
-        if expected_host_generation is not None and active_host_gen != expected_host_generation:
-            raise LocalSignInStale("Host generation was superseded")
 
         candidate_sha = hashlib.sha256(token.encode("utf-8")).hexdigest()
         now = float(self.clock())
@@ -320,8 +338,11 @@ class SessionTokenManager:
             expires_at = record.get("expires_at")
             if not isinstance(expires_at, (int, float)) or now >= float(expires_at):
                 raise LocalSignInExpired("Scoped owner session has expired")
-            if record.get("host_generation") != active_host_gen:
-                raise LocalSignInStale("Scoped owner session belongs to a stale host generation")
+            device_id = record.get("device_id")
+            if record.get("host_generation") is not None:
+                self._require_host_generation(record["host_generation"], expected_host_generation)
+            elif device_id is None:
+                raise LocalSignInDenied("Malformed session store")
             if record.get("owner_epoch") != cur_epoch:
                 raise LocalSignInStale("Scoped owner session belongs to a stale owner epoch")
             rec_owner_sha = record.get("owner_token_sha256")
@@ -329,9 +350,31 @@ class SessionTokenManager:
                 rec_owner_sha, cur_owner_sha
             ):
                 raise LocalSignInStale("Owner credential was rotated")
+            if device_id is not None:
+                devices = DeviceRefreshTokenManager(self.directory, clock=self.clock)
+                if device_id not in devices.active_devices(cur_epoch):
+                    raise LocalSignInStale("Paired device was revoked")
             return "owner"
 
         raise LocalSignInDenied("Unknown scoped owner session token")
+
+    def _require_host_generation(self, bound: Any, expected: str | None) -> None:
+        try:
+            handoff = _read_private_json(self.handoff_path, label="Local owner handoff state")
+        except (OSError, ValueError) as exc:
+            raise LocalSignInStale("Owner session state is unavailable or invalidated") from exc
+        active = handoff.get("host_generation")
+        if not isinstance(active, str) or not active:
+            raise LocalSignInStale("Missing active host generation")
+        if expected is not None and active != expected:
+            raise LocalSignInStale("Host generation was superseded")
+        if bound != active:
+            raise LocalSignInStale("Scoped owner session belongs to a stale host generation")
+
+
+def _device_id(token_sha256: str) -> str:
+    """Public handle for a stored device; it cannot be used to authenticate."""
+    return token_sha256[:32]
 
 
 class DeviceRefreshTokenManager:
@@ -404,19 +447,48 @@ class DeviceRefreshTokenManager:
             "expires_at": expires_at,
             "device_label": device_label,
             "owner_epoch": owner_epoch,
+            "device_id": _device_id(token_sha256),
         }
 
-    def exchange_refresh_token(
+    def active_devices(self, owner_epoch: int) -> dict[str, dict[str, Any]]:
+        """Return unexpired device records by device ID. Raises if storage is unusable."""
+        try:
+            store = _read_private_json(self.refresh_path, label="Device refresh token store")
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            raise StorageUnavailable("Device refresh token store is unavailable") from exc
+        tokens_map = store.get("tokens")
+        if store.get("owner_epoch") != owner_epoch or not isinstance(tokens_map, dict):
+            return {}
+        now = float(self.clock())
+        return {
+            _device_id(sha): record
+            for sha, record in tokens_map.items()
+            if isinstance(record, dict)
+            and record.get("owner_epoch") == owner_epoch
+            and isinstance(record.get("expires_at"), (int, float))
+            and float(record["expires_at"]) > now
+        }
+
+    def revoke(self, device_id: str, *, owner_epoch: int) -> bool:
+        if device_id not in self.active_devices(owner_epoch):
+            return False
+        store = _read_private_json(self.refresh_path, label="Device refresh token store")
+        store["tokens"] = {
+            sha: record for sha, record in store["tokens"].items() if _device_id(sha) != device_id
+        }
+        _write_private_json(self.refresh_path, store)
+        return True
+
+    def touch_refresh_token(
         self,
         refresh_token: str,
         *,
         current_owner_epoch: int,
-        session_manager: SessionTokenManager,
-        host_generation: str,
-        owner_token_sha256: str,
-        session_ttl_seconds: float = DEFAULT_SESSION_TTL_S,
         sliding_ttl_seconds: float = DEFAULT_REFRESH_TOKEN_TTL_S,
-    ) -> dict[str, Any]:
+    ) -> tuple[str, float]:
+        """Verify a device credential, extend its expiry, and return (device ID, expiry)."""
         if (
             not isinstance(refresh_token, str)
             or not refresh_token.startswith(REFRESH_TOKEN_PREFIX)
@@ -478,12 +550,30 @@ class DeviceRefreshTokenManager:
                 "tokens": pruned,
             },
         )
+        return _device_id(candidate_sha), new_expires_at
 
+    def exchange_refresh_token(
+        self,
+        refresh_token: str,
+        *,
+        current_owner_epoch: int,
+        session_manager: SessionTokenManager,
+        host_generation: str,
+        owner_token_sha256: str,
+        session_ttl_seconds: float = DEFAULT_SESSION_TTL_S,
+        sliding_ttl_seconds: float = DEFAULT_REFRESH_TOKEN_TTL_S,
+    ) -> dict[str, Any]:
+        device_id, new_expires_at = self.touch_refresh_token(
+            refresh_token,
+            current_owner_epoch=current_owner_epoch,
+            sliding_ttl_seconds=sliding_ttl_seconds,
+        )
         issued = session_manager.issue_session_token(
             host_generation=host_generation,
             owner_epoch=current_owner_epoch,
             owner_token_sha256=owner_token_sha256,
             ttl_seconds=session_ttl_seconds,
+            device_id=device_id,
         )
 
         return {
@@ -497,6 +587,7 @@ class DeviceRefreshTokenManager:
             "expires_at": issued["expires_at"],
             "refresh_token": refresh_token,
             "refresh_expires_at": new_expires_at,
+            "device_id": device_id,
         }
 
     def revoke_all(self) -> None:
@@ -775,15 +866,16 @@ class LocalOwnerSignInBroker:
             handoff["consumed_at"] = now
             _write_private_json(self.handoff_path, handoff)
 
+            refr = self.refresh_manager.issue_refresh_token(
+                owner_epoch=tokens.owner_epoch,
+                device_label="web_browser",
+            )
             issued = self.session_manager.issue_session_token(
                 host_generation=str(handoff["host_generation"]),
                 owner_epoch=tokens.owner_epoch,
                 owner_token_sha256=current_owner_sha,
                 ttl_seconds=self.session_ttl_seconds,
-            )
-            refr = self.refresh_manager.issue_refresh_token(
-                owner_epoch=tokens.owner_epoch,
-                device_label="web_browser",
+                device_id=refr["device_id"],
             )
             return {
                 "status": "authenticated",
@@ -793,6 +885,7 @@ class LocalOwnerSignInBroker:
                 "session_token": issued["session_token"],
                 "refresh_token": refr["refresh_token"],
                 "refresh_expires_at": refr["expires_at"],
+                "device_id": refr["device_id"],
                 "host_generation": issued["host_generation"],
                 "owner_epoch": issued["owner_epoch"],
                 "expires_at": issued["expires_at"],
@@ -991,15 +1084,16 @@ class LocalOwnerSignInBroker:
         )
         with _store_lock(self.directory):
             current_owner_sha = hashlib.sha256(tokens["owner"].encode("utf-8")).hexdigest()
+            refr = self.refresh_manager.issue_refresh_token(
+                owner_epoch=tokens.owner_epoch,
+                device_label="recovery",
+            )
             issued = self.session_manager.issue_session_token(
                 host_generation=self.host_generation,
                 owner_epoch=tokens.owner_epoch,
                 owner_token_sha256=current_owner_sha,
                 ttl_seconds=self.session_ttl_seconds,
-            )
-            refr = self.refresh_manager.issue_refresh_token(
-                owner_epoch=tokens.owner_epoch,
-                device_label="recovery",
+                device_id=refr["device_id"],
             )
             return {
                 "status": "authenticated",
@@ -1009,6 +1103,7 @@ class LocalOwnerSignInBroker:
                 "session_token": issued["session_token"],
                 "refresh_token": refr["refresh_token"],
                 "refresh_expires_at": refr["expires_at"],
+                "device_id": refr["device_id"],
                 "host_generation": issued["host_generation"],
                 "owner_epoch": issued["owner_epoch"],
                 "expires_at": issued["expires_at"],
@@ -1078,16 +1173,17 @@ class LocalOwnerSignInBroker:
             # Invalidate all device refresh tokens
             self.refresh_manager.revoke_all()
 
-            # Mint a new session token and device refresh token for the new epoch
+            # Mint a new device refresh token and session token for the new epoch
+            refr = self.refresh_manager.issue_refresh_token(
+                owner_epoch=self.owner_epoch,
+                device_label="rotation",
+            )
             issued = self.session_manager.issue_session_token(
                 host_generation=self.host_generation,
                 owner_epoch=self.owner_epoch,
                 owner_token_sha256=new_owner_sha,
                 ttl_seconds=self.session_ttl_seconds,
-            )
-            refr = self.refresh_manager.issue_refresh_token(
-                owner_epoch=self.owner_epoch,
-                device_label="rotation",
+                device_id=refr["device_id"],
             )
             response: dict[str, Any] = {
                 "status": "rotated",
@@ -1097,6 +1193,7 @@ class LocalOwnerSignInBroker:
                 "session_token": issued["session_token"],
                 "refresh_token": refr["refresh_token"],
                 "refresh_expires_at": refr["expires_at"],
+                "device_id": refr["device_id"],
                 "host_generation": issued["host_generation"],
                 "owner_epoch": self.owner_epoch,
                 "rotated_at": rotation_result.get("rotated_at"),

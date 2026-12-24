@@ -1,0 +1,55 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "1.0",
+      "default": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "device_id": {
+      "pattern": "^[0-9a-f]{32}$",
+      "title": "Device Id",
+      "type": "string"
+    },
+    "device_name": {
+      "maxLength": 120,
+      "title": "Device Name",
+      "type": "string"
+    },
+    "created_at": {
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "title": "Created At",
+      "type": "integer"
+    },
+    "last_used_at": {
+      "anyOf": [
+        {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Last Used At"
+    },
+    "expires_at": {
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "title": "Expires At",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "device_id",
+    "device_name",
+    "created_at",
+    "expires_at"
+  ],
+  "title": "OwnerDevice",
+  "type": "object"
+}

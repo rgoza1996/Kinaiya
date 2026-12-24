@@ -140,7 +140,7 @@ flowchart LR
 
 ## Run the host
 
-Once installed and configured, add `~/.local/bin` to `PATH`, start the loopback host services, and export your local owner login credential for the web UI:
+Once installed and configured, add `~/.local/bin` to `PATH` and start Kinaiya. `kinaiya start` runs the host services and web UI together and signs your browser in. To run them separately:
 
 ```sh
 # 1. Ensure ~/.local/bin is on PATH in the current shell:
@@ -152,12 +152,15 @@ export PATH="$HOME/.local/bin:$PATH"
 # 3. Start Agent-only host services (Session :8760 + Agent :8761, plus Converse/Decisions if enabled in setup):
 kinaiya serve host
 
-# 4. In a second terminal, export the owner browser sign-in token to ~/.local/share/kinaiya/data/owner-login.txt (mode 0600):
-kinaiya owner-login
-
-# 5. Serve the matching release's prebuilt Flutter owner web UI on http://127.0.0.1:8780:
+# 4. In a second terminal, serve the matching release's prebuilt Flutter owner web UI on
+#    http://127.0.0.1:8780. The first browser to open it is signed in and stays paired:
 kinaiya web
+
+# 5. Optional: show a one-time code that signs in the phone app or another device:
+kinaiya pair
 ```
+
+- **Signing in a phone or another device:** enter the code from `kinaiya pair`, or from **Options → Connection → Pair or manage devices** in a signed-in app. Each device keeps its own revocable credential and stays signed in; the owner token never leaves the host. The device must already be able to reach the host over HTTPS or loopback. See [device pairing](docs/adr/0113-owner-device-pairing.md).
 
 - **Owner authentication vs internal service tokens:** Kinaiya manages internal service-to-service credentials in `~/.local/share/kinaiya/data/service-tokens.json` (`0600`); never edit or share that file. `kinaiya owner-login` exports only the `owner` bearer token to `~/.local/share/kinaiya/data/owner-login.txt` (or `--output <path>`, `0600`, without printing the token to stdout) so you can sign into the local web UI or authenticate owner API requests.
 
@@ -170,6 +173,7 @@ kinaiya web
 | **Non-interactive cloud setup** | `kinaiya setup --yes --endpoint https://api.meta.ai/v1 --model <model-id> --allow-cloud --credential-env MY_PROVIDER_KEY` | Records the env var **name** (`MY_PROVIDER_KEY`) and cloud disclosure consent; never pass a raw key. |
 | **Start host services** | `kinaiya serve host` | Session (`:8760`) + Agent (`:8761`); adds Converse/Decisions only if enabled in setup. `serve all` remains a developer path. |
 | **Send a direct Agent task** | `kinaiya agent "Write a small file"` | Connects directly to Agent (`:8761`). Unapproved writes/shell calls wait for owner approval. |
+| **Pair another device** | `kinaiya pair` | Shows a single-use code, valid for 5 minutes, that signs in another owner app. |
 | **Export owner web login** | `kinaiya owner-login` | Writes a `0600` local credential file (`owner-login.txt`) for signing into the loopback web UI. |
 | **Check installed version** | `kinaiya version` | Verifies and prints the active generation's immutable release receipt. |
 | **Check / plan updates** | `kinaiya update --plan --channel nightly` | Read-only check (`--check` or `--plan`); never creates directories, downloads archives, or restarts services. |

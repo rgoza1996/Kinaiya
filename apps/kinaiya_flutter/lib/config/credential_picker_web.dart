@@ -18,6 +18,13 @@ Future<void> exportCredential(String filename, String content) async {
 @JS('kinaiyaDeviceProof')
 external JSPromise<JSString> _deviceProof(JSString? value);
 
+@JS('kinaiyaForgetDeviceProof')
+external JSPromise<JSAny?> _forgetDeviceProof();
+
+Future<void> forgetDeviceProof() async {
+  await _forgetDeviceProof().toDart;
+}
+
 Future<String?> readDeviceProof() async {
   try {
     final proof = (await _deviceProof(null).toDart).toDart;

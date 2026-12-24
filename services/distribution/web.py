@@ -30,6 +30,7 @@ FORBIDDEN_ASSET_NAMES = frozenset(
         "local-owner-sessions.json",
         "local-recovery-challenge.json",
         "device-refresh-tokens.json",
+        "owner-pairing-code.json",
         "owner-login.txt",
     }
 )
