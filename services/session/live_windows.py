@@ -106,6 +106,11 @@ def _pair(store, original):
     )
 
 
+def publishing():
+    """Whether the current append belongs to a native live publication."""
+    return _CURRENT.get() is not None
+
+
 def guard_window(store, request, window):
     """One utterance cannot silently switch between legacy and live publication."""
     current = _CURRENT.get()
