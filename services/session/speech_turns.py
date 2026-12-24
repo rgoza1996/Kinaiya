@@ -32,6 +32,9 @@ INDEXES = """
         WHERE kind='converse.speech_result';
     CREATE INDEX IF NOT EXISTS entries_speech_routed ON entries(session_id,epoch,sequence)
         WHERE kind='routing.speech_routed';
+    CREATE INDEX IF NOT EXISTS entries_speech_routed_directive ON entries(
+        json_extract(value,'$.payload.directive_event_id'),sequence)
+        WHERE kind='routing.speech_routed';
     CREATE INDEX IF NOT EXISTS entries_speech_refused ON entries(
         json_extract(value,'$.payload.source_event_id'),sequence)
         WHERE kind='routing.speech_refused';
@@ -110,6 +113,57 @@ def reply_count(store, directive_id):
         "AND json_extract(value,'$.payload.speech_directive_id')=?",
         (directive_id,),
     ).fetchone()[0]
+
+
+def directed(store, source_id):
+    """The first step's outcome for one source: its directive or refusal."""
+    return _by_source(store, DIRECTIVE_KIND, source_id) or _directive_refused(store, source_id)
+
+
+def pending_directives(store, limit):
+    """Finished turns of current conversations still without an Agent decision."""
+    if type(limit) is not int or not 1 <= limit <= 200:
+        raise JournalError("Invalid pending-directive query bound")
+    rows = store.db.execute(
+        "SELECT d.value FROM entries d JOIN sessions s ON s.session_id=d.session_id "
+        "WHERE d.kind='routing.speech_directed' "
+        "AND d.epoch=json_extract(s.value,'$.epoch') "
+        "AND json_extract(d.value,'$.payload.conversation') NOT IN "
+        "('WAIT_FOR_NEXT_WINDOW','WAIT_WITH_BACKCHANNEL') "
+        "AND NOT EXISTS (SELECT 1 FROM entries r WHERE r.kind='routing.speech_routed' "
+        "AND json_extract(r.value,'$.payload.directive_event_id')=+d.event_id) "
+        "AND NOT EXISTS (SELECT 1 FROM entries r WHERE r.kind='routing.speech_refused' "
+        "AND r.session_id=d.session_id "
+        "AND json_extract(r.value,'$.payload.directive_event_id')=+d.event_id) "
+        "ORDER BY d.sequence LIMIT ?",
+        (limit,),
+    ).fetchall()
+    return [JournalEntry.model_validate_json(row[0]) for row in rows]
+
+
+def route_state(store, directive_id):
+    """One consistent observation of everything the second step depends on."""
+    directive = store.entry(directive_id)
+    if directive.kind != DIRECTIVE_KIND:
+        raise JournalError("Speech routing needs a directive")
+    source = store.entry(directive.payload["source_event_id"])
+    utterance = directive.payload["utterance_id"]
+    window = store._window_row(directive.session_id, directive.epoch, utterance)
+    text = None if window is None else window.payload.get("text", "")
+    replies = store.db.execute(
+        "SELECT value FROM entries WHERE kind='conversation.converse' "
+        "AND json_extract(value,'$.payload.speech_directive_id')=? ORDER BY sequence LIMIT 64",
+        (directive_id,),
+    ).fetchall()
+    return {
+        "window": window,
+        "result": result(store, directive_id),
+        "replies": [JournalEntry.model_validate_json(row[0]) for row in replies],
+        "superseded": window is not None
+        and source.kind == "conversation.window"
+        and source.payload.get("text", "") != text,
+        "duplicate": window is not None and _words_routed(store, directive, utterance, text),
+    }
 
 
 def _legacy_routed(store, session_id, thread_id, epoch, utterance_id):

@@ -933,8 +933,29 @@ def create_app(
         "/v1/transcript/windows/pending",
         dependencies=[Depends(auth.require("owner", "decisions"))],
     )
-    async def pending_windows(limit: int = Query(100, ge=1, le=200)):
-        return store.pending_windows(limit=limit)
+    async def pending_windows(limit: int = Query(100, ge=1, le=200), ordered: bool = False):
+        return store.pending_windows(limit=limit, ordered=ordered)
+
+    @app.get(
+        "/v1/transcript/speech/directed",
+        dependencies=[Depends(auth.require("owner", "decisions"))],
+    )
+    async def speech_directed(source_event_id: str = Query(min_length=1, max_length=128)):
+        return store.speech_directed(source_event_id)
+
+    @app.get(
+        "/v1/transcript/speech/pending",
+        dependencies=[Depends(auth.require("owner", "decisions"))],
+    )
+    async def pending_speech_directives(limit: int = Query(100, ge=1, le=200)):
+        return store.pending_speech_directives(limit=limit)
+
+    @app.get(
+        "/v1/transcript/speech/route-state",
+        dependencies=[Depends(auth.require("owner", "decisions"))],
+    )
+    async def speech_route_state(directive_event_id: str = Query(min_length=1, max_length=128)):
+        return store.speech_route_state(directive_event_id)
 
     @app.get(
         "/v1/transcript/windows/attempts",

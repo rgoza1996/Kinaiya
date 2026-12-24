@@ -8,6 +8,14 @@ from datetime import UTC, datetime
 
 from packages.contracts.memory import MemoryBinding
 from packages.contracts.models import AppendRequest, SpeechWindow, WindowDecision
+from packages.contracts.speech_turns import (
+    CONTRACT,
+    DIRECTIVE_KIND,
+    RESPOND,
+    RESULT_KIND,
+    SpeechDirective,
+    SpeechResult,
+)
 from packages.providers.disclosure import combine_scopes, scope_allowed
 from packages.providers.realtime_audio import NativeAudioReply
 from packages.providers.text import ProviderCleanupError, ProviderRefusal, owned_http_stream_cleanup
@@ -72,6 +80,7 @@ class PreparedReply:
     messages: object = None
     native_audio_reply: object = None
     task_context_frame: object = None
+    failed: bool = False
 
 
 class WindowConverseController:
@@ -87,6 +96,8 @@ class WindowConverseController:
         self.after = 0
         self.last_error = None
         self.locks = {}
+        # Ordered directives (#744) whose outcome is not yet recorded.
+        self.unsettled = {}
         runtime._window_text_ready = self.provider_released
 
     def provider_released(self, session_id):
@@ -355,7 +366,68 @@ class WindowConverseController:
         )
 
     def _bind_reply(self, prepared, request):
-        return request
+        if getattr(prepared.decision, "kind", None) != DIRECTIVE_KIND:
+            return request
+        return request.model_copy(
+            update={
+                "payload": {
+                    **request.payload,
+                    "speech_directive_id": prepared.decision.event_id,
+                    "speech_reply": "full",
+                }
+            }
+        )
+
+    async def _speech_result(self, directive, outcome, count, reason):
+        await self._native(
+            "append",
+            AppendRequest(
+                session_id=directive.session_id,
+                thread_id=directive.thread_id,
+                epoch=directive.epoch,
+                kind=RESULT_KIND,
+                causes=[directive.event_id],
+                payload=SpeechResult(
+                    contract=CONTRACT,
+                    directive_event_id=directive.event_id,
+                    utterance_id=directive.payload["utterance_id"],
+                    outcome=outcome,
+                    reply_count=count,
+                    reason_code=reason,
+                ).model_dump(mode="json"),
+                idempotency_key=f"speech-result:{directive.event_id}",
+            ),
+        )
+
+    async def _skip(self, entry, reason):
+        """Say that a requested reply will not happen, so routing need not wait."""
+        if entry.kind == DIRECTIVE_KIND and entry.payload["conversation"] in RESPOND:
+            await self._speech_result(entry, "skipped", 0, reason)
+
+    async def _settle(self):
+        """Record finished generations. Playback is a separate, later concern."""
+        for key, prepared in list(self.unsettled.items()):
+            directive = prepared.decision
+            if (datetime.now(UTC) - directive.created_at).total_seconds() > 60:
+                self.unsettled.pop(key)
+                continue
+            if prepared.task is None or not prepared.task.done():
+                continue
+            stopped = prepared.abandoned or prepared.failed
+            if not stopped and prepared.published < len(prepared.chunks):
+                continue  # Waiting for the user's opening.
+            outcome = "failed" if stopped or prepared.published == 0 else "generated"
+            # An unconfirmed final append may have committed one more reply.
+            counts = [prepared.published]
+            if prepared.reply_request is not None:
+                counts.append(prepared.published + 1)
+            for count in counts:
+                try:
+                    await self._speech_result(directive, outcome, count, "generation_" + outcome)
+                    self.unsettled.pop(key)
+                    break
+                except NativeJournalUnavailable:
+                    self.last_error = "journal_unavailable"
 
     def _instructions(self, prepared, frame):
         return self.runtime.personality + frame.block
@@ -715,6 +787,7 @@ class WindowConverseController:
         except NativeJournalUnavailable:
             await self._native_failure(prepared)
         except Exception as exc:
+            prepared.failed = True
             if isinstance(exc, ProviderCleanupError):
                 prepared.cleanup_failed = True
                 self._abandon(prepared)
@@ -839,9 +912,14 @@ class WindowConverseController:
                     else:
                         await self.flush(p)
             return
-        if entry.kind != "routing.window_decided" or entry.origin != "decisions":
+        if (
+            entry.kind not in {"routing.window_decided", DIRECTIVE_KIND}
+            or entry.origin != "decisions"
+        ):
             return
-        d = WindowDecision.model_validate(entry.payload)
+        d = (SpeechDirective if entry.kind == DIRECTIVE_KIND else WindowDecision).model_validate(
+            entry.payload
+        )
         source = await self._native("resolve", d.source_event_id)
         if (
             source.kind != "conversation.window"
@@ -863,17 +941,20 @@ class WindowConverseController:
         ):
             return
         if (datetime.now(UTC) - source.created_at).total_seconds() > 60 or not self.runtime.enabled:
+            await self._skip(entry, "converse_unavailable")
             return
         w = SpeechWindow.model_validate(source.payload)
         epoch = await self._native_call(self.runtime._epoch, source.session_id)
         try:
             admission = self.runtime.admission()
         except (OSError, ValueError, RuntimeError):
+            await self._skip(entry, "converse_unavailable")
             return
         candidate = PreparedReply(
             source, entry, d.conversation, epoch.generation, admission=admission
         )
         if await self.current(candidate) is None:
+            await self._skip(entry, "speech_superseded")
             return
         if d.conversation == "IGNORE":
             return
@@ -898,6 +979,7 @@ class WindowConverseController:
         if not self.runtime.typed_provider_ready(source.session_id):
             raise ProviderCleanupPending("typed_cleanup_pending")
         if await self._native("window_response", source.session_id, source.epoch, w.utterance_id):
+            await self._skip(entry, "already_replied")
             return
         if (
             old is not None
@@ -906,6 +988,8 @@ class WindowConverseController:
         ):
             old.behavior = d.conversation
             await self.flush(old)
+            if old.decision.event_id != entry.event_id:
+                await self._skip(entry, "reply_already_started")
             return
         if old is not None:
             self._abandon(old)
@@ -925,6 +1009,8 @@ class WindowConverseController:
         ).generation
         candidate.task = WindowGenerationTask(self.generate(candidate))
         self.pending[source.session_id] = candidate
+        if entry.kind == DIRECTIVE_KIND:
+            self.unsettled[entry.event_id] = candidate
 
     async def tick(self):
         # Stops survive a completed/evicted reply and a failed transcript read.
@@ -951,6 +1037,7 @@ class WindowConverseController:
                 p.consumer_done.set()
             if p.abandoned and self._released(p) and self.pending.get(p.source.session_id) is p:
                 self.pending.pop(p.source.session_id, None)
+        await self._settle()
         return len(entries)
 
     async def close(self):

@@ -1313,6 +1313,7 @@ def serve(args):
         )
         from services.decisions.prompts import configured_prompt
         from services.decisions.runtime import DecisionsWorker, ModelClassifier
+        from services.decisions.speech_worker import SpeechTurnWorker
         from services.decisions.window_routing import WindowAgentDispatcher, WindowClassifier
         from services.decisions.window_worker import WindowDecisionsWorker
         from services.settings.provider_catalog import ProviderCatalog
@@ -1378,8 +1379,14 @@ def serve(args):
             external_agent=external_agent,
         )
         windows_enabled = config.get("streaming_windows", {}).get("enabled", True)
+        # Ordered speech turns (#744) stay off until the voice rehearsal.
+        ordered_turns = config.get("streaming_windows", {}).get("ordered_turns", False)
+        if type(ordered_turns) is not bool:
+            raise SystemExit("streaming_windows.ordered_turns must be true or false")
+        if ordered_turns and external_agent is not None:
+            raise SystemExit("Ordered speech turns do not support the external Agent")
         windows = (
-            WindowDecisionsWorker(
+            (SpeechTurnWorker if ordered_turns else WindowDecisionsWorker)(
                 worker.journal,
                 worker.agent,
                 WindowClassifier(
