@@ -62,6 +62,17 @@ def _by_source(store, kind, source_id):
     )
 
 
+def _directive_refused(store, source_id):
+    """An Agent-stage refusal can name newer words; it must not dispose of them."""
+    return _one(
+        store,
+        "SELECT value FROM entries WHERE kind='routing.speech_refused' "
+        "AND json_extract(value,'$.payload.source_event_id')=? "
+        "AND json_extract(value,'$.payload.stage')='directive' ORDER BY sequence LIMIT 1",
+        (source_id,),
+    )
+
+
 def speech(store, session_id, epoch, utterance_id):
     return _one(
         store,
@@ -257,7 +268,7 @@ def _validate_directive(store, request, record):
     _require(request.causes == causes, "A directive must cite exactly the speech it judged")
     _require(
         _by_source(store, DIRECTIVE_KIND, source.event_id) is None
-        and _by_source(store, REFUSAL_KIND, source.event_id) is None,
+        and _directive_refused(store, source.event_id) is None,
         "This speech already has its directive or refusal",
     )
 
@@ -416,7 +427,7 @@ def _validate_refusal(store, request, record):
         _require(request.causes == [source.event_id], "A refusal must cite its speech")
         _require(
             _by_source(store, DIRECTIVE_KIND, source.event_id) is None
-            and _by_source(store, REFUSAL_KIND, source.event_id) is None,
+            and _directive_refused(store, source.event_id) is None,
             "This speech already has its directive or refusal",
         )
         return

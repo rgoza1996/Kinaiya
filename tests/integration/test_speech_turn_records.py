@@ -448,6 +448,14 @@ def test_refusal_is_terminal_and_never_falls_back_to_combined_routing(turns):
     assert turns.store.pending_windows() == []
 
 
+def test_refusing_old_words_leaves_the_new_words_answerable(turns):
+    old = turns.window("rolling", "Research weather.", capture_ended=False)
+    directive = turns.direct(old)
+    new = turns.window("rolling", "Research rainfall.", window_index=1, capture_ended=False)
+    turns.refuse(new, directive)  # The refusal cites the words that replaced them.
+    turns.direct(new)
+
+
 def test_combined_and_ordered_routing_cannot_share_an_utterance(turns):
     captured = turns.speech() and turns.window()
     with refused("cannot claim an ordered"):
