@@ -168,7 +168,8 @@ class Flow:
             if len(self.records(kind)) >= count:
                 await self.step(3)
                 return self.records(kind)
-        pytest.fail(f"No {kind}: {self.converse.last_error} {self.worker.last_error} {[(e.kind, e.payload) for e in self.all()]}")
+        seen = [(e.kind, e.payload.get("reason_code")) for e in self.all()]
+        pytest.fail(f"No {kind}: {self.converse.last_error} {self.worker.last_error} {seen}")
 
     def all(self):
         return self.store.read(session_id=self.session.session_id, limit=200)

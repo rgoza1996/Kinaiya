@@ -1116,6 +1116,7 @@ class AppState extends ChangeNotifier {
         if (entry.epoch == session.epoch &&
             (entry.kind == 'conversation.window' ||
                 entry.kind == 'routing.window_decided' ||
+                entry.kind == 'routing.speech_directed' ||
                 entry.kind == 'routing.window_status' ||
                 entry.kind == 'converse.window_state' ||
                 entry.kind == 'delivery.updated' ||
