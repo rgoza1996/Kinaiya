@@ -18,6 +18,7 @@ from services.converse.runtime import SpeechChunker
 from services.converse.task_context import check_disclosure as check_task_disclosure
 from services.converse.task_context import prepare as prepare_task_context
 from services.converse.task_context import publication_scopes as task_publication_scopes
+from services.converse.tools import begin_tools
 
 
 class NativeJournalUnavailable(Exception):
@@ -72,6 +73,7 @@ class PreparedReply:
     messages: object = None
     native_audio_reply: object = None
     task_context_frame: object = None
+    tools: object = None
 
 
 class WindowConverseController:
@@ -649,6 +651,23 @@ class WindowConverseController:
                 raise ValueError("Window disclosure does not permit this provider")
             if not allowed_scope(prepared.provider, self.runtime.personality_scope):
                 raise ValueError("Personality scope is not permitted for the selected provider")
+            if getattr(self.runtime, "native_audio", None) is None:
+                # Offered before measurement, so their tokens are counted.
+                prepared.tools = begin_tools(
+                    self.runtime,
+                    source,
+                    prepared.provider,
+                    current=lambda: self._local_current(prepared),
+                    check=lambda: check_task_disclosure(
+                        self.runtime, prepared.task_context_frame, prepared.provider
+                    ),
+                    on_scopes=lambda scopes: setattr(
+                        prepared,
+                        "content_scope",
+                        combine_scopes(prepared.content_scope, *scopes),
+                    ),
+                    native=self._native,
+                )
             messages = await self._recover(lambda: self._prepare(prepared), prepared=prepared)
             if (
                 messages is None
@@ -778,7 +797,7 @@ class WindowConverseController:
     async def _owned_provider_stream(self, messages, prepared):
         if not allowed_scope(prepared.provider, prepared.content_scope):
             raise ValueError("Compiled context scope is not permitted for the provider")
-        stream = prepared.provider.stream(messages)
+        stream = (prepared.tools or prepared.provider).stream(messages)
         try:
             yield stream
         finally:

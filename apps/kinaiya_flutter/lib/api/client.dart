@@ -53,6 +53,34 @@ class ApiException implements Exception {
   String toString() => 'ApiException($status): $message';
 }
 
+/// Experimental Converse tool calls, as last confirmed by the host.
+class ConverseToolSettings {
+  const ConverseToolSettings({
+    required this.enabled,
+    required this.revision,
+    required this.modelSupported,
+  });
+  final bool enabled;
+  final int revision;
+  final bool modelSupported;
+
+  static ConverseToolSettings fromJson(Map<String, Object?> data) {
+    if (data case {
+      'contract_version': 1,
+      'enabled': final bool enabled,
+      'revision': final int revision,
+      'model_supported': final bool modelSupported,
+    } when revision >= 0) {
+      return ConverseToolSettings(
+        enabled: enabled,
+        revision: revision,
+        modelSupported: modelSupported,
+      );
+    }
+    throw const FormatException('Invalid Converse tool settings.');
+  }
+}
+
 /// Converse SSE stream event.
 class ConverseEvent {
   ConverseEvent(this.type, this.raw);
@@ -965,6 +993,21 @@ class KinaiyaClient {
 
   Future<Map<String, Object?>> setConverseEnabled(bool enabled) =>
       _post(converseBase, '/v1/converse/enabled', {'enabled': enabled});
+
+  Future<ConverseToolSettings> converseTools() async =>
+      ConverseToolSettings.fromJson(
+        await _get(converseBase, '/v1/converse/options/tools'),
+      );
+
+  Future<ConverseToolSettings> setConverseTools(
+    bool enabled,
+    int expectedRevision,
+  ) async => ConverseToolSettings.fromJson(
+    await _post(converseBase, '/v1/converse/options/tools', {
+      'enabled': enabled,
+      'expected_revision': expectedRevision,
+    }),
+  );
 
   Future<Map<String, Object?>> converseHealth() =>
       _get(converseBase, '/health', auth: false);

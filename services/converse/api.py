@@ -298,6 +298,7 @@ def create_app(
     from services.converse.capture_api import install_capture_controls
     from services.converse.memory_api import install_memory_controls
     from services.converse.stt_model_api import install_stt_model_controls
+    from services.converse.tools_api import install_tool_controls
     from services.converse.tts_model_api import install_tts_model_controls
 
     if live_consumer is not None:
@@ -394,6 +395,7 @@ def create_app(
     )
     app.add_middleware(ModelApiOwnership)
     install_capture_controls(app, runtime, auth)
+    install_tool_controls(app, runtime, auth)
     install_stt_model_controls(app, runtime, auth)
     install_tts_model_controls(app, runtime, auth)
 

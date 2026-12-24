@@ -14,6 +14,7 @@ import '../presentation/controller.dart';
 import '../state/app_state.dart';
 import '../state/agent_model_writes.dart';
 import 'converse_memory.dart';
+import 'converse_tools.dart';
 import 'design_tokens.dart';
 import 'mcp_settings.dart';
 import 'options_model_editor.dart';
@@ -1318,6 +1319,12 @@ class _OptionsWorkspaceState extends State<OptionsWorkspace> {
                 }
               },
             ),
+          ),
+          const SizedBox(height: KinaiyaDesign.spaceSm),
+          ConverseToolsSwitch(
+            key: ObjectKey(client?.converseModels),
+            client: client,
+            active: current,
           ),
           const SizedBox(height: KinaiyaDesign.spaceMd),
           Column(
