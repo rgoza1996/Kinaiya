@@ -1,13 +1,16 @@
 """Owner device pairing over the real Session app and credential files (#763)."""
 
 import concurrent.futures
+import hashlib
 import json
 import stat
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
+from packages.contracts import owner_devices as contracts
 from services.common.auth import Auth, load_or_create_tokens, rotate_owner_token
 from services.common.owner_devices import MAX_PAIRING_ATTEMPTS, OwnerDevices
 from services.common.owner_signin import LocalOwnerSignInBroker, LocalSignInError
@@ -231,3 +234,22 @@ def test_cli_pair_prints_only_the_code_and_never_creates_credentials(host, capsy
     with pytest.raises(SystemExit, match="No host credentials"):
         pair_device(SimpleNamespace(data_dir=missing, json=False))
     assert not missing.exists()
+
+
+# Published 1.0 wire schemas: a change here is a contract change (#763).
+SCHEMA_SHA256 = {
+    "OwnerPairingIssued": "b3cc0ad247829315c0ef84c06c56ba8532cf1778a7aca763e29d8f2732627016",
+    "OwnerPairingRedeem": "615118b3bbf674d11df033f641e701d1cb7cc22c465742a3ee6ff020c00f0c4c",
+    "OwnerDeviceRenew": "c1a76c366fef09a0b2cf94219a7b692ffc8c8f7e7da8cb93559fa4092fe04f8c",
+    "OwnerDeviceSession": "5bf546ccf35798a203ad9b509f8a8ceeac3dca29edba7a9255aaa9b0223fb59d",
+    "OwnerDeviceIssued": "9fd3c7c83763b199850187567aee172a55e3c47816c0aab617deeb894c14ccbd",
+    "OwnerDevice": "a1e37571c24b0e544b88437b9aa5329c3d5d7801eb892bd66ddf8e21d846b686",
+    "OwnerDevicePage": "a64c0201a16c22e1681c70117a0ded6c37d1ad138d83a0e2ab861d9fa282ebdd",
+}
+
+
+@pytest.mark.parametrize("name", SCHEMA_SHA256)
+def test_published_schemas_match_the_contracts(name):
+    path = Path(__file__).resolve().parents[2] / "packages/contracts/schemas" / f"{name}.json"
+    assert json.loads(path.read_bytes()) == getattr(contracts, name).model_json_schema()
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == SCHEMA_SHA256[name]
