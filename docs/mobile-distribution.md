@@ -34,8 +34,9 @@ written only by `scripts/mobile_build.py`.
 
 Which app to install: the **companion** pairs with a one-time code and never asks
 for the host owner credential, so it is the safer choice for a phone. The owner
-client offers Converse and Agent text, and needs a manually entered owner
-credential that stays in memory only.
+client offers Converse and Agent text with full owner authority. It signs in once
+with a code from `kinaiya pair` or another signed-in device, then stays signed in
+with its own revocable credential ([ADR0113](adr/0113-owner-device-pairing.md)).
 
 ## Android
 
@@ -91,9 +92,9 @@ owner operation on the Linux host (`kinaiya update`).
 Off-loopback connections require HTTPS with normal certificate verification;
 there is no trust-all or cleartext override. The companion distinguishes an
 untrusted certificate, an unreachable host, and revoked/expired access, and never
-reflects raw server text. Grants and owner credentials remain in memory: a
-process restart requires pairing again. Persistent, platform-backed credential
-storage is not implemented (it needs its own threat model and tests).
+reflects raw server text. Companion grants remain in memory: a process restart
+requires pairing again. The owner client keeps its device credential in Android
+Keystore-encrypted storage or the iOS Keychain; owner tokens are never stored.
 
 ## Release owner setup (one time)
 
