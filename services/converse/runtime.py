@@ -31,6 +31,7 @@ from services.converse.memory import MemoryLease, MemoryUse, scope_key
 from services.converse.task_context import check_disclosure as check_task_disclosure
 from services.converse.task_context import prepare as prepare_task_context
 from services.converse.task_context import publication_scopes as task_publication_scopes
+from services.converse.tools import begin_tools
 from services.converse.tts_text import normalize_for_tts
 
 
@@ -261,6 +262,8 @@ class ConverseRuntime:
         self._text_admitting = set()
         self.model_settings = None
         self.capture_settings = None
+        # Experimental model tools (ADR 0115); None or off means none are offered.
+        self.tools = None
         self._capture_options_unavailable = False
         self._model_options_unavailable = False
         self._model_preparing = set()
@@ -1565,6 +1568,19 @@ class ConverseRuntime:
                 # Protect the transport before __anext__: EOF and provider error
                 # can enter HTTP close before our independent aclose owner runs.
                 with owned_http_stream_cleanup():
+                    # Offered before measurement, so their tokens are counted.
+                    tools = begin_tools(
+                        self,
+                        source,
+                        provider,
+                        current=lambda: self._text_current(operation),
+                        check=lambda: check_task_disclosure(self, frame, provider),
+                        on_scopes=lambda scopes: setattr(
+                            operation,
+                            "content_scope",
+                            combine_scopes(operation.content_scope, *scopes),
+                        ),
+                    )
                     projection, lease = await self.memory.prepare(
                         MemoryBinding(
                             session_id=request.session_id,
@@ -1600,7 +1616,7 @@ class ConverseRuntime:
                         operation.cancel()
                         return
                     self.observe_context(operation, source, projection)
-                    operation.iterator = aiter(provider.stream(projection.messages))
+                    operation.iterator = aiter((tools or provider).stream(projection.messages))
                     async for delta in operation.iterator:
                         if not self._text_current(operation):
                             operation.cancel()

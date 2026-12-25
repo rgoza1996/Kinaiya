@@ -27,6 +27,7 @@ from packages.contracts.agent_tools import (
     SUPPORTED_NATIVE_TOOL_ORDER as NATIVE_TOOL_ORDER,
 )
 from packages.contracts.models import ProviderInfo
+from packages.providers.chat_tools import ToolCallAssembler, ToolCallError, offered_tools
 
 
 class ProviderError(RuntimeError):
@@ -576,13 +577,36 @@ def _compatible_choice(payload):
     return choice
 
 
-def _compatible_content(value):
+def _compatible_tool_calls(value, assembler):
+    """Join one delta's call fragments; the reply that offered no tools has no assembler."""
+    calls = value.get("tool_calls") if isinstance(value, dict) else None
+    if assembler is None or calls is None:
+        return
+    if not isinstance(calls, list):
+        raise _refusal("malformed tool call")
+    for call in calls:
+        function = call.get("function") if isinstance(call, dict) else None
+        if not isinstance(function, dict) or call.get("type") not in {None, "function"}:
+            raise _refusal("malformed tool call")
+        try:
+            assembler.add(
+                call.get("index"),
+                call_id=call.get("id"),
+                name=function.get("name"),
+                arguments=function.get("arguments"),
+            )
+        except ToolCallError as exc:
+            raise _refusal(str(exc)) from exc
+
+
+def _compatible_content(value, *, tools=False):
     if not isinstance(value, dict):
         raise _refusal("malformed text message")
     role = value.get("role")
     if role is not None and role != "assistant":
         raise _refusal("malformed text message")
-    if any(value.get(key) is not None for key in ("tool_calls", "function_call", "refusal")):
+    refused = ("function_call", "refusal") if tools else ("tool_calls", "function_call", "refusal")
+    if any(value.get(key) is not None for key in refused):
         raise _refusal("unsupported tool output or refusal")
     content = value.get("content")
     if content is not None and not isinstance(content, str):
@@ -614,7 +638,9 @@ class _CompatibleStreamEvent:
     done: bool
 
 
-async def _iter_compatible_events(response) -> AsyncIterator[_CompatibleStreamEvent]:
+async def _iter_compatible_events(
+    response, assembler=None
+) -> AsyncIterator[_CompatibleStreamEvent]:
     total = events = out_bytes = data_bytes = 0
     line_buf, data_lines = bytearray(), []
     seen_stop = seen_done = False
@@ -640,12 +666,16 @@ async def _iter_compatible_events(response) -> AsyncIterator[_CompatibleStreamEv
             raise _refusal("choice after stop")
         if any(choice.get(key) is not None for key in ("tool_calls", "function_call", "refusal")):
             raise _refusal("unsupported tool output or refusal")
-        content = _compatible_content(choice.get("delta"))
+        content = _compatible_content(choice.get("delta"), tools=assembler is not None)
+        _compatible_tool_calls(choice.get("delta"), assembler)
         finish = choice.get("finish_reason")
         # Validate the entire event before yielding, including a final delta
         # carrying both text and a finish reason.
         if finish is not None:
-            if finish != "stop":
+            # Some compatible servers end a tool request with an ordinary stop.
+            if finish != "stop" and not (
+                finish == "tool_calls" and assembler is not None and assembler.parts
+            ):
                 raise _refusal("incomplete or unsupported finish")
             seen_stop = True
         if content:
@@ -716,12 +746,22 @@ async def _iter_compatible_events(response) -> AsyncIterator[_CompatibleStreamEv
 
 
 async def _iter_compatible_stream(response) -> AsyncIterator[str]:
-    async for event in _iter_compatible_events(response):
+    """Yield text, then one `ChatToolCalls` if this reply offered tools and got a request."""
+    assembler = ToolCallAssembler() if offered_tools() is not None else None
+    async for event in _iter_compatible_events(response, assembler):
         if event.text:
             yield event.text
+    if assembler is not None and assembler.parts:
+        try:
+            calls = assembler.calls()
+        except ToolCallError as exc:
+            raise _refusal(str(exc)) from exc
+        yield calls
 
 
 class CompatibleTextProvider:
+    chat_tools = True
+
     def __init__(
         self,
         base_url: str,
@@ -768,6 +808,20 @@ class CompatibleTextProvider:
         }
         if self.reasoning_effort is not None:
             body["reasoning_effort"] = self.reasoning_effort
+        offered = offered_tools() if stream else None
+        if offered is not None:
+            body["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": copy.deepcopy(tool.parameters),
+                    },
+                }
+                for tool in offered.tools
+            ]
+            body["tool_choice"] = offered.choice
         return body
 
     async def complete(self, messages):
@@ -1354,10 +1408,60 @@ class MetaResponsesProvider:
             },
         }
 
+    @property
+    def chat_tools(self):
+        # Structured actions are Agent's protocol and own the whole response.
+        return not self.structured_actions
+
+    @staticmethod
+    def _responses_items(messages):
+        """Map a reply's chat-style tool turns onto Responses input items."""
+        items = []
+        for message in messages:
+            if message.get("role") == "tool":
+                items.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": message["tool_call_id"],
+                        "output": message["content"],
+                    }
+                )
+            elif message.get("tool_calls"):
+                if message.get("content"):
+                    items.append({"role": "assistant", "content": message["content"]})
+                items.extend(
+                    {
+                        "type": "function_call",
+                        "call_id": call["id"],
+                        "name": call["function"]["name"],
+                        "arguments": call["function"]["arguments"],
+                    }
+                    for call in message["tool_calls"]
+                )
+            else:
+                items.append(message)
+        return items
+
     def body(self, messages, stream):
         from packages.providers.meta_policy import WONDER_STANDARD_MODEL
 
+        offered = offered_tools() if stream and self.chat_tools else None
+        if offered is not None:
+            messages = self._responses_items(messages)
         result = self._body(messages, stream)
+        if offered is not None:
+            result["tools"] = [
+                {
+                    "type": "function",
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": copy.deepcopy(tool.parameters),
+                    # Optional parameters are not expressible in strict schemas.
+                    "strict": False,
+                }
+                for tool in offered.tools
+            ]
+            result["tool_choice"] = offered.choice
         if self.model == WONDER_STANDARD_MODEL:
             result["store"] = False
         return result
@@ -1800,6 +1904,7 @@ class MetaResponsesProvider:
         if not agent_export_permitted():
             raise ProviderRefusal("Agent tool metadata disclosure changed")
         terminal = False
+        assembler = ToolCallAssembler() if self.chat_tools and offered_tools() is not None else None
         async with client.stream("POST", "responses", json=body) as response:
             if _http_cleanup_owned.get():
                 response.stream = _OwnedHTTPStream(response.stream)
@@ -1811,6 +1916,22 @@ class MetaResponsesProvider:
                 event = json.loads(line[6:])
                 if event.get("type") == "response.output_text.delta":
                     yield event["delta"]
+                elif (
+                    assembler is not None
+                    and event.get("type") == "response.output_item.done"
+                    and isinstance(event.get("item"), dict)
+                    and event["item"].get("type") == "function_call"
+                ):
+                    item = event["item"]
+                    try:
+                        assembler.add(
+                            len(assembler.parts),
+                            call_id=item.get("call_id"),
+                            name=item.get("name"),
+                            arguments=item.get("arguments"),
+                        )
+                    except ToolCallError as exc:
+                        raise ProviderRefusal(f"Meta response refused: {exc}") from exc
                 elif event.get("type") == "response.completed":
                     terminal = True
                 elif event.get("type") in {"response.failed", "response.incomplete", "error"}:
@@ -1823,6 +1944,12 @@ class MetaResponsesProvider:
                     raise ProviderError(message)
         if not terminal:
             raise ProviderError("Meta stream disconnected before completion")
+        if assembler is not None and assembler.parts:
+            try:
+                calls = assembler.calls()
+            except ToolCallError as exc:
+                raise ProviderRefusal(f"Meta response refused: {exc}") from exc
+            yield calls
 
     async def close(self):
         await self.http.aclose()

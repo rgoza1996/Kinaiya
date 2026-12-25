@@ -1204,6 +1204,13 @@ def serve(args):
             )
         except (OSError, ValueError, RuntimeError, sqlite3.Error):
             runtime._tts_options_unavailable = True
+        from services.converse.tools import ConverseTools
+
+        try:
+            runtime.tools = ConverseTools(args.data_dir.resolve() / "converse-tools.json")
+        except (OSError, ValueError):
+            # An unreadable choice is never treated as consent.
+            runtime.tools = None
         rolling_enabled = bool(config.get("streaming_windows", {}).get("enabled", True))
         live_consumer = (
             LiveConverseController(runtime, rolling_windows_enabled=rolling_enabled)

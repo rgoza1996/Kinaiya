@@ -65,6 +65,7 @@ ALLOWED_KINDS = {
         "conversation.revision",
         "delivery.updated",
         "converse.safety",
+        "converse.tool_call",
         "converse.speech_result",
         "converse.window_state",
         "converse.synthesis",
