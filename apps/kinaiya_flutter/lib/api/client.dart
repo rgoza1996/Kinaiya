@@ -94,6 +94,24 @@ class ConverseEvent {
   }
 
   String get error => raw['error'] as String? ?? 'Unknown Converse error';
+
+  /// What the person can do about a failed reply. The service sends only an
+  /// error name, so nothing from the model or its server is shown here.
+  String get failureMessage => switch (error) {
+    'OpenRouterConversationTooLong' =>
+      'This conversation is too long for the selected OpenRouter model. Start a new conversation or choose a model with a larger context.',
+    'OpenRouterKeyRejected' =>
+      'OpenRouter rejected the API key. Check the key in Options.',
+    'OpenRouterCreditsRequired' =>
+      'The OpenRouter account or key has no credit left.',
+    'OpenRouterModelUnavailable' =>
+      'OpenRouter cannot offer this model. Check the model ID and your OpenRouter privacy settings.',
+    'OpenRouterRateLimited' =>
+      'OpenRouter is limiting requests to this model. Wait a moment, then try again.',
+    'OpenRouterError' =>
+      'OpenRouter refused the request. Check the model and its reasoning setting in Options.',
+    _ => 'Kinaiya could not reply. Please try again.',
+  };
 }
 
 class NativeAudioClipAdmission {

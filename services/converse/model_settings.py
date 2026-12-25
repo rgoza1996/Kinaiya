@@ -30,6 +30,7 @@ from services.settings.provider_factory import (
     declaration_info,
     inspect_recipe,
     open_recipe,
+    openrouter_chat,
 )
 
 BOUNDARY = "settled_converse_operations"
@@ -415,6 +416,11 @@ class ConverseModelSettings:
                 inspect_recipe(self.catalog, reference, role="converse")
                 selectable = True
                 reason = "Measured text interface; readiness and model quality are unverified"
+                if config["kind"] == "compatible":
+                    reason = (
+                        "OpenRouter checks the conversation length, not Kinaiya; "
+                        "readiness and model quality are unverified"
+                    )
             except (ValueError, RuntimeError, OSError, sqlite3.Error):
                 pass
             result.append(
@@ -427,6 +433,7 @@ class ConverseModelSettings:
                     "reasoning": config.get("reasoning_effort"),
                     "reasoning_options": list(EFFORTS)
                     if config["kind"] in {"meta", "measured_chat"}
+                    or openrouter_chat(config, "converse")
                     else ["none"]
                     if config["kind"] == "lmstudio"
                     else [],

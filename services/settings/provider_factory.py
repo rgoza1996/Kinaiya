@@ -90,6 +90,17 @@ def declaration_info(config):
     )
 
 
+def openrouter_chat(config, role):
+    """An owner-authorized `compatible` declaration for exactly OpenRouter (ADR 0116)."""
+    from packages.providers.openrouter_chat import is_openrouter_origin
+
+    return (
+        role == "converse"
+        and config["kind"] == "compatible"
+        and is_openrouter_origin(config["base_url"])
+    )
+
+
 def _recipe(catalog, binding, reasoning, role="agent"):
     if role not in {"agent", "converse"}:
         raise ValueError("Unsupported measured text role")
@@ -117,6 +128,13 @@ def _recipe(catalog, binding, reasoning, role="agent"):
             label = "Agent" if role == "agent" else "Converse"
             raise ValueError(f"Meta {label} requests require explicit measured context limits")
         effort = config["reasoning_effort"] if reasoning is None else reasoning
+    elif openrouter_chat(config, role):
+        if reasoning not in {None, *EFFORTS}:
+            raise ValueError("Unsupported OpenRouter reasoning effort")
+        if config["credential"] is None:
+            raise ValueError("OpenRouter requires a saved API key")
+        effort = config["reasoning_effort"] if reasoning is None else reasoning
+        effort = effort or "none"
     else:
         raise ValueError(
             "This catalog adapter cannot measure Agent complete requests"
@@ -219,6 +237,20 @@ def open_captured_recipe(
             config["model"],
             context_tokens=config["context_tokens"],
             api_key=key or "",
+            max_tokens=config["max_tokens"],
+            reasoning_effort=recipe.reasoning,
+            timeout=config["timeout_s"],
+        )
+    elif config["kind"] == "compatible":
+        if not openrouter_chat(config, role) or auxiliary or pre_generation_proofs:
+            raise ValueError("OpenRouter chat is available only for Converse text")
+        from packages.providers.openrouter_chat import OpenRouterTextProvider
+
+        provider = OpenRouterTextProvider(
+            config["base_url"],
+            config["model"],
+            api_key=key or "",
+            allow_cloud=config["allow_cloud"],
             max_tokens=config["max_tokens"],
             reasoning_effort=recipe.reasoning,
             timeout=config["timeout_s"],

@@ -1040,7 +1040,8 @@ class _OptionsProviderEditorState extends State<OptionsProviderEditor> {
         ],
         if (_kind == 'compatible')
           const Text(
-            'Compatible API shape alone does not provide native measured Agent/Converse admission. The role owner must report support; this profile is unqualified.',
+            'Compatible API shape alone does not provide native measured Agent/Converse admission. The role owner must report support; this profile is unqualified.\n'
+            'Exception: https://openrouter.ai/api/v1 works for Converse with cloud access and a saved key. OpenRouter checks the conversation length instead of Kinaiya.',
           ),
         if (_kind == 'measured_chat')
           const Text(

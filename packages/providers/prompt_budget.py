@@ -23,6 +23,14 @@ class PromptCountUnavailable(ProviderError):
     """No trustworthy optional measurement; never substitute a guessed count."""
 
 
+def endpoint_checks_context(provider) -> bool:
+    """True only for an adapter whose endpoint admits or refuses the whole prompt.
+
+    Such a prompt is unmeasured. Callers send it complete; they never estimate.
+    """
+    return getattr(provider, "endpoint_checks_context", False) is True
+
+
 def request_digest(body):
     return hashlib.sha256(
         json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")

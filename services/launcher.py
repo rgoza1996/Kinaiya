@@ -297,7 +297,14 @@ def provider(
 
             result = LayaRoutingProvider(**profile)
         else:
-            result = CompatibleTextProvider(**profile)
+            from packages.providers.openrouter_chat import (
+                OpenRouterTextProvider,
+                is_openrouter_origin,
+            )
+
+            # Other roles keep the plain adapter and their own requirements.
+            chat = role == "converse" and is_openrouter_origin(profile.get("base_url"))
+            result = (OpenRouterTextProvider if chat else CompatibleTextProvider)(**profile)
     elif kind == "qwen3":
         if role != "converse":
             raise SystemExit(

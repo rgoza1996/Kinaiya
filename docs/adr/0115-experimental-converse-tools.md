@@ -48,4 +48,4 @@ the model. LM Studio's native protocol, managed local workers and the buffered
 realtime audio adapter do not offer tools yet; they reply as before, and the app
 says the connection cannot use tools.
 
-OpenRouter text for Converse is separately blocked by #767.
+OpenRouter text for Converse is covered by ADR 0116.

@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
+from services.settings import openrouter_models
 from services.settings.custom_providers_env import (
     CustomProviderConflictError,
     CustomProviderError,
@@ -17,7 +18,11 @@ from services.settings.custom_providers_env import (
     CustomProvidersEnvStore,
     CustomProviderValidationError,
 )
-from services.settings.provider_catalog import ProviderCatalogConflict, ProviderChange
+from services.settings.provider_catalog import (
+    CredentialBinding,
+    ProviderCatalogConflict,
+    ProviderChange,
+)
 
 _MAX_REQUEST_BYTES = 65536
 _DISCOVER_ALLOWED_KEYS = {
@@ -250,6 +255,27 @@ def router(catalog, auth, custom_store=None):
             raise _error(
                 503, "Provider change outcome is unconfirmed; inspect its exact receipt"
             ) from None
+
+    @routes.post("/openrouter/models")
+    async def openrouter_model_list(request: Request, response: Response):
+        """Contact OpenRouter with one saved key. Nothing is saved or selected."""
+        response.headers["Cache-Control"] = "no-store"
+        if catalog is None:
+            raise _error(503, "Provider catalog is not enabled on this host")
+        try:
+            body = await _json_body(request)
+            if set(body) != {"credential"}:
+                raise ValueError("Unexpected fields")
+            binding = CredentialBinding.model_validate(body["credential"])
+        except HTTPException:
+            raise
+        except (ValueError, TypeError, UnicodeError, RecursionError):
+            raise _error(422, "Model listing requires one saved credential") from None
+        try:
+            key = catalog.credential(binding.id, binding.generation, for_new=True)
+        except (OSError, ValueError, sqlite3.Error):
+            raise _error(409, "The saved credential changed; refresh before listing") from None
+        return await openrouter_models.list_models(key)
 
     @routes.get("/changes/{key}")
     async def receipt(key: str, response: Response):

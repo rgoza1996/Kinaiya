@@ -1819,10 +1819,7 @@ class _CharacterViewState extends State<CharacterView> {
             if (turnOwnsCleanup(nonce, _s.turnNonce)) {
               _s.appendHistory(
                 AppView.character,
-                ChatMsg(
-                  role: 'system',
-                  text: 'Kinaiya could not reply. Please try again.',
-                ),
+                ChatMsg(role: 'system', text: event.failureMessage),
               );
             }
         }
