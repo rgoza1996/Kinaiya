@@ -442,9 +442,9 @@ def test_refusal_is_terminal_and_never_falls_back_to_combined_routing(turns):
         turns.direct(speech)
     window = turns.window("rolling", capture_ended=False)
     turns.refuse(window)
-    for attempt in (turns.legacy, turns.legacy_status):
-        with refused("cannot claim an ordered"):
-            attempt(window)
+    with refused("cannot claim an ordered"):
+        turns.legacy(window)
+    turns.legacy_status(window)  # A visible status routes nothing.
     assert turns.store.pending_windows() == []
 
 

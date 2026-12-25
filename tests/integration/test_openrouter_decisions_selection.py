@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from packages.contracts.client import JournalClient
 from packages.contracts.decisions_models import DecisionsModelChange
 from packages.contracts.models import AppendRequest, SessionRequest, SpeechWindow, Task
+from packages.providers import decision_capture
 from packages.providers.decision_capture import CaptureNativeUnavailable, decision_attempt
 from packages.providers.openrouter_decisions import (
     OPENROUTER_DECISIONS_MODELS,
@@ -121,6 +122,7 @@ def hold_latest_response(monkeypatch, count):
                 if request.url.path == "/v1/transcript/windows/latest" and report["held"] < count:
                     assert response.status_code == 200
                     report["held"] += 1
+                    decision_capture.asyncio.expire()
                     try:
                         await asyncio.Event().wait()
                     finally:

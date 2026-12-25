@@ -1008,9 +1008,6 @@ class Store:
                 )
             ):
                 raise JournalError("Window status does not bind an authenticated source")
-            from services.session.speech_turns import guard_legacy_routing
-
-            guard_legacy_routing(self, source)
         row = self.db.execute(
             "SELECT request,value FROM entries WHERE session_id=? AND writer=? AND idem=?",
             (request.session_id, role, request.idempotency_key),
@@ -1458,13 +1455,31 @@ class Store:
             ).fetchone()
         return JournalEntry.model_validate_json(row[0]) if row else None
 
-    def pending_windows(self, *, limit=100):
+    def pending_windows(self, *, limit=100, ordered=False):
         """Bounded fair admission from durable, undisposed transcript entries.
 
         Busy/retrying/classifying receipts do not retire work. Epoch reset is
         already a durable native fence; old epochs cannot accept new receipts.
         Rank within sessions so one session's backlog cannot fill every page.
+        `ordered` selects the first step of ordered speech turns (#744), whose
+        later windows stay admissible after an earlier one has its directive.
         """
+        owned = """NOT EXISTS (
+                SELECT 1 FROM entries t
+                WHERE t.kind IN ('conversation.speech','routing.speech_directed','routing.speech_refused')
+                AND t.session_id=e.session_id AND t.epoch=e.epoch
+                AND json_extract(t.value,'$.payload.utterance_id')
+                    =json_extract(e.value,'$.payload.utterance_id')
+                AND (:ordered=0 OR t.kind='conversation.speech')
+            )
+            AND (:ordered=0 OR (NOT EXISTS (
+                SELECT 1 FROM entries t WHERE t.kind='routing.speech_directed'
+                AND json_extract(t.value,'$.payload.source_event_id')=+e.event_id
+            ) AND NOT EXISTS (
+                SELECT 1 FROM entries t WHERE t.kind='routing.speech_refused'
+                AND json_extract(t.value,'$.payload.source_event_id')=+e.event_id
+                AND json_extract(t.value,'$.payload.stage')='directive'
+            )))"""
         if type(limit) is not int or not 1 <= limit <= 200:
             raise JournalError("Invalid pending-window query bound")
         with self.lock:
@@ -1484,13 +1499,9 @@ class Store:
                           AND c.writer='converse'
                           AND json_extract(c.value,'$.payload.source_event_id')=+e.event_id
                       )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM entries t
-                          WHERE t.kind IN ('conversation.speech','routing.speech_directed','routing.speech_refused')
-                          AND t.session_id=e.session_id AND t.epoch=e.epoch
-                          AND json_extract(t.value,'$.payload.utterance_id')
-                              =json_extract(e.value,'$.payload.utterance_id')
-                      )
+                      AND """
+                + owned
+                + """
                       AND e.epoch=json_extract(s.value,'$.epoch')
                       AND json_extract(s.value,'$.channel')='converse'
                       AND NOT EXISTS (
@@ -1505,10 +1516,10 @@ class Store:
                       )
                 ), admitted AS (
                     SELECT sequence, session_position FROM pending
-                    ORDER BY session_position, sequence LIMIT ?
+                    ORDER BY session_position, sequence LIMIT :limit
                 ) SELECT e.value FROM admitted a JOIN entries e ON e.sequence=a.sequence
                   ORDER BY a.session_position, a.sequence""",
-                (limit,),
+                {"limit": limit, "ordered": int(ordered)},
             ).fetchall()
         return [JournalEntry.model_validate_json(row[0]) for row in rows]
 
@@ -1542,19 +1553,41 @@ class Store:
         return JournalEntry.model_validate_json(row[0]) if row else None
 
     def window_control(self, session_id, epoch, agent_interrupt=False):
+        # Ordered turns (#744) can interrupt in either step.
         condition = (
-            "json_extract(value,'$.payload.agent_route')='INTERRUPT_CURRENT_TASK'"
+            "kind IN ('routing.window_decided','routing.speech_directed','routing.speech_routed') "
+            "AND (json_extract(value,'$.payload.agent_route')='INTERRUPT_CURRENT_TASK' "
+            "OR json_extract(value,'$.payload.interrupt_task_id') IS NOT NULL)"
             if agent_interrupt
-            else "json_extract(value,'$.payload.conversation')!='IGNORE'"
+            else "kind IN ('routing.window_decided','routing.speech_directed') "
+            "AND json_extract(value,'$.payload.conversation')!='IGNORE'"
         )
         with self.lock:
             row = self.db.execute(
-                "SELECT value FROM entries WHERE session_id=? AND epoch=? AND kind='routing.window_decided' AND "
+                "SELECT value FROM entries WHERE session_id=? AND epoch=? AND "
                 + condition
                 + " ORDER BY json_extract(value,'$.payload.source_sequence') DESC,sequence DESC LIMIT 1",
                 (session_id, epoch),
             ).fetchone()
         return JournalEntry.model_validate_json(row[0]) if row else None
+
+    def speech_directed(self, source_event_id):
+        from services.session.speech_turns import directed
+
+        with self.lock:
+            return directed(self, source_event_id)
+
+    def pending_speech_directives(self, *, limit=100):
+        from services.session.speech_turns import pending_directives
+
+        with self.lock:
+            return pending_directives(self, limit)
+
+    def speech_route_state(self, directive_event_id):
+        from services.session.speech_turns import route_state
+
+        with self.lock:
+            return route_state(self, directive_event_id)
 
     def window_dispatches(
         self,
@@ -2280,10 +2313,25 @@ class LocalJournal:
     async def window_decision(self, source_event_id):
         return self.store.window_decision(source_event_id)
 
-    async def pending_windows(self, *, limit=100):
+    async def pending_windows(self, *, limit=100, ordered=False):
         if self.role not in {"owner", "decisions"}:
             raise PermissionError("Window admission requires owner or Decisions")
-        return self.store.pending_windows(limit=limit)
+        return self.store.pending_windows(limit=limit, ordered=ordered)
+
+    async def speech_directed(self, source_event_id):
+        if self.role not in {"owner", "decisions"}:
+            raise PermissionError("Speech routing requires owner or Decisions")
+        return self.store.speech_directed(source_event_id)
+
+    async def pending_speech_directives(self, *, limit=100):
+        if self.role not in {"owner", "decisions"}:
+            raise PermissionError("Speech routing requires owner or Decisions")
+        return self.store.pending_speech_directives(limit=limit)
+
+    async def speech_route_state(self, directive_event_id):
+        if self.role not in {"owner", "decisions"}:
+            raise PermissionError("Speech routing requires owner or Decisions")
+        return self.store.speech_route_state(directive_event_id)
 
     async def window_classification_attempts(self, source_event_id):
         if self.role not in {"owner", "decisions"}:

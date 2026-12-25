@@ -62,7 +62,25 @@ The five schemas are additive and separately pinned. Contracts 1.0 and 2.0 are
 unchanged. New partial indexes are created when the database is next opened. An
 older build can open that database, but does not enforce these rules.
 
+## Running it
+
+`streaming_windows.ordered_turns: true` in the host configuration turns on the
+two-step flow for spoken windows. It is off by default and refuses to start with
+an external Agent. Both Decisions steps currently judge the transcript.
+
+1. Decisions asks its unchanged classifier and uses only the reply timing, plus a
+   clear stop of a running task.
+2. Converse replies, or skips, and records the result. Generation counts as
+   finished before playback, so listening to a long reply does not delay Agent.
+3. Decisions asks again with Converse's reply in context and uses only the Agent
+   answer. With no reply the request is identical and reuses the first answer.
+
+Decisions waits up to ten seconds for Converse's result, then continues and says
+`not_observed`. If the user changes their words first, the old turn is refused
+and the new words get their own. A failed first step is shown as a window error
+and blocks both Converse and Agent for that turn.
+
 ## Not included
 
-Producers, consumers, audio delivery to Decisions, clarification expiry, UI and
-the runtime switch are later #744 increments.
+`conversation.speech`, audio delivery to Decisions, clarification and
+acknowledgments are later #744 increments.

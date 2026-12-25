@@ -262,6 +262,16 @@ class NativeAudioClipOwner {
             'error',
           }.contains(payload['phase']);
     }
+    if (entry.kind == 'routing.speech_directed') {
+      // Ordered turns (#744) time the reply first; Agent work comes later.
+      return const {
+        'IGNORE',
+        'WAIT_FOR_NEXT_WINDOW',
+        'WAIT_WITH_BACKCHANNEL',
+        'RESPOND_INTERRUPT_USER',
+        'RESPOND_WITHOUT_INTERRUPTING_USER',
+      }.contains(payload['conversation']);
+    }
     final target = payload['target_task_id'];
     final revision = payload['expected_objective_revision'];
     final targetValid =
@@ -329,7 +339,9 @@ class NativeAudioClipOwner {
         if (entry.kind == 'routing.window_status') ...{
           'phase': entry.payload['phase'],
           'reason': entry.payload['reason'],
-        } else ...{
+        } else if (entry.kind == 'routing.speech_directed')
+          'conversation': entry.payload['conversation']
+        else ...{
           for (final field in const [
             'conversation',
             'agent_route',
@@ -368,10 +380,12 @@ class NativeAudioClipOwner {
         payload['append_unconfirmed'] == true ||
         payload['delivery'] == 'delivery_unknown') {
       notice = NativeAudioNotice.unconfirmed;
-    } else if (entry.kind == 'routing.window_decided') {
+    } else if (entry.kind == 'routing.window_decided' ||
+        entry.kind == 'routing.speech_directed') {
       notice = payload['conversation'] == 'IGNORE'
           ? NativeAudioNotice.noReply
-          : payload['conversation'] == 'WAIT_FOR_NEXT_WINDOW'
+          : payload['conversation'] == 'WAIT_FOR_NEXT_WINDOW' ||
+                payload['conversation'] == 'WAIT_WITH_BACKCHANNEL'
           ? NativeAudioNotice.waiting
           : NativeAudioNotice.preparing;
     } else if (entry.kind == 'converse.window_state') {

@@ -207,6 +207,43 @@ List<String> _messages(AppState state) =>
     state.converseHistory.map((row) => row.text).toList();
 
 void main() {
+  test('an ordered directive reports reply timing and no Agent route', () {
+    JournalEntry directive(String conversation, int sequence) {
+      final original = _decision(
+        source(),
+        conversation: conversation,
+        sequence: sequence,
+      );
+      return JournalEntry(
+        eventId: original.eventId,
+        sequence: sequence,
+        sessionId: original.sessionId,
+        threadId: original.threadId,
+        epoch: original.epoch,
+        kind: 'routing.speech_directed',
+        origin: 'decisions',
+        causes: original.causes,
+        payload: {...original.payload}..remove('agent_route'),
+      );
+    }
+
+    final owner = _owner();
+    owner.deferStatus(directive('RESPOND_INTERRUPT_USER', 6));
+    owner.confirm(source());
+    final pending = owner.takePending().single;
+    expect(pending.payload.containsKey('agent_route'), false);
+    expect(owner.observeStatus(pending), NativeAudioNotice.preparing);
+    expect(
+      owner.observeStatus(directive('WAIT_WITH_BACKCHANNEL', 7)),
+      NativeAudioNotice.waiting,
+    );
+    expect(
+      owner.observeStatus(directive('IGNORE', 8)),
+      NativeAudioNotice.noReply,
+    );
+    expect(owner.statusCandidate(directive('QUEUE', 9)), false);
+  });
+
   for (final scope in [ContentScope.localOnly, ContentScope.publicSynthetic]) {
     test(
       'source ACK captures and enforces the explicit ${scope.wireValue} scope',
