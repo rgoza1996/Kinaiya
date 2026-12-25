@@ -6,13 +6,16 @@ import 'package:flutter/services.dart';
 
 import '../config/connection.dart';
 import '../config/credential_picker.dart';
+import '../config/device_pairing.dart';
 import '../state/app_state.dart';
+import 'device_pairing.dart';
 import 'visual_theme.dart';
 import 'widgets.dart';
 
 /// Connection setup: trusted local auto-connect status plus advanced manual
 /// service URLs and owner access token field.
-/// Owner credentials stay in memory. A local browser can remember its device pairing.
+/// Owner credentials stay in memory. A paired device remembers only its own
+/// revocable credential.
 class SetupDialog extends StatefulWidget {
   const SetupDialog({
     super.key,
@@ -35,6 +38,7 @@ class _SetupDialogState extends State<SetupDialog> {
   late final TextEditingController _converse;
   late final TextEditingController _decisions;
   late final TextEditingController _token;
+  final TextEditingController _pairingCode = TextEditingController();
   final FocusNode _connectFocusNode = FocusNode(
     debugLabel: 'setup-connect-primary-action',
   );
@@ -53,7 +57,10 @@ class _SetupDialogState extends State<SetupDialog> {
   @override
   void initState() {
     super.initState();
-    final c = widget.state.connection ?? ConnectionProfile.defaults();
+    final c =
+        widget.state.connection ??
+        widget.state.devicePairing?.saved?.profile ??
+        ConnectionProfile.defaults();
     _session = TextEditingController(text: c.sessionUrl);
     _agent = TextEditingController(text: c.agentUrl);
     _converse = TextEditingController(text: c.converseUrl);
@@ -64,7 +71,12 @@ class _SetupDialogState extends State<SetupDialog> {
         widget.localSignInExchange != null ||
         widget.state.isTrustedLocalFirstRun ||
         kIsWeb;
-    _showServiceEndpointFields = !isLocalFirstRun;
+    // A phone needs its host's address before a code can work.
+    _showServiceEndpointFields =
+        !isLocalFirstRun ||
+        (widget.state.usesPairingCode &&
+            widget.state.devicePairing?.saved == null &&
+            widget.state.connection == null);
     if (widget.localSignInExchange != null ||
         widget.state.localSignInExchange != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -86,7 +98,9 @@ class _SetupDialogState extends State<SetupDialog> {
       backendProfile: _profile,
     );
     if (!mounted) return false;
-    final c = widget.state.connection;
+    // An unreachable host still leaves the saved addresses to show.
+    final c =
+        widget.state.connection ?? widget.state.devicePairing?.saved?.profile;
     if (c != null) {
       _session.text = c.sessionUrl;
       _agent.text = c.agentUrl;
@@ -94,6 +108,34 @@ class _SetupDialogState extends State<SetupDialog> {
       _decisions.text = c.decisionsUrl ?? '';
     }
     return verified;
+  }
+
+  void _showProblem(String problem) {
+    _triggerFocusNode = _connectFocusNode;
+    setState(() => _validationModalMessage = problem);
+    _okFocusNode.requestFocus();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _validationModalMessage != null) {
+        _okFocusNode.requestFocus();
+      }
+    });
+  }
+
+  Future<void> _handlePairDevice() async {
+    final code = _pairingCode.text.trim();
+    final target = _profileWithToken('');
+    final problem =
+        target.validateUrls() ?? (code.isEmpty ? pairingHelp : null);
+    if (problem != null) {
+      _showProblem(problem);
+      return;
+    }
+    await widget.state.pairDevice(code, target);
+    if (!mounted || !widget.state.sessionAuthenticated) return;
+    setState(() {
+      _pairingCode.clear();
+      _showServiceEndpointFields = false;
+    });
   }
 
   Future<void> _handleRecoverAccess() async {
@@ -223,13 +265,48 @@ class _SetupDialogState extends State<SetupDialog> {
     _converse.dispose();
     _decisions.dispose();
     _token.dispose();
+    _pairingCode.dispose();
     _connectFocusNode.dispose();
     _okFocusNode.dispose();
     _alertFocusScopeNode.dispose();
     super.dispose();
   }
 
+  ConnectionProfile _profileWithToken(String token, {String? deviceId}) =>
+      ConnectionProfile(
+        sessionUrl: _session.text,
+        agentUrl: _agent.text,
+        converseUrl: _converse.text,
+        decisionsUrl: _decisions.text,
+        ownerToken: token,
+        backendProfile: _profile,
+        deviceId: deviceId,
+      );
+
+  bool _hasAddressesOf(ConnectionProfile? other) =>
+      other != null &&
+      _session.text == other.sessionUrl &&
+      _agent.text == other.agentUrl &&
+      _converse.text == other.converseUrl &&
+      _decisions.text.trim() == (other.decisionsUrl ?? '');
+
   void _connect() {
+    final current = widget.state.connection;
+    final keepsToken =
+        _token.text.isEmpty &&
+        (current?.ownerToken.isNotEmpty ?? false) &&
+        _hasAddressesOf(current);
+    if (widget.state.usesPairingCode && _token.text.isEmpty && !keepsToken) {
+      // The saved credential goes only to the host that issued it, so a changed
+      // address needs a new code.
+      if (_pairingCode.text.trim().isEmpty &&
+          _hasAddressesOf(widget.state.devicePairing?.saved?.profile)) {
+        unawaited(_retryLocalSignIn());
+      } else {
+        unawaited(_handlePairDevice());
+      }
+      return;
+    }
     if (widget.state.localSignInExchange != null &&
         widget.state.connection == null &&
         _token.text.isEmpty &&
@@ -240,36 +317,15 @@ class _SetupDialogState extends State<SetupDialog> {
       unawaited(_handleRecoverAccess());
       return;
     }
-    final profile = ConnectionProfile(
-      sessionUrl: _session.text,
-      agentUrl: _agent.text,
-      converseUrl: _converse.text,
-      decisionsUrl: _decisions.text,
-      ownerToken:
-          _token.text.isEmpty &&
-              (widget.state.connection?.ownerToken.isNotEmpty ?? false) &&
-              _session.text == widget.state.connection?.sessionUrl &&
-              _agent.text == widget.state.connection?.agentUrl &&
-              _converse.text == widget.state.connection?.converseUrl &&
-              _decisions.text.trim() ==
-                  (widget.state.connection?.decisionsUrl ?? '')
-          ? widget.state.connection!.ownerToken
-          : _token.text,
-      backendProfile: _profile,
-    );
+    final profile = keepsToken
+        ? _profileWithToken(current!.ownerToken, deviceId: current.deviceId)
+        : _profileWithToken(_token.text);
     final problem = profile.validate();
     if (problem != null) {
-      _triggerFocusNode = _connectFocusNode;
-      setState(() => _validationModalMessage = problem);
-      _okFocusNode.requestFocus();
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _validationModalMessage != null) {
-          _okFocusNode.requestFocus();
-        }
-      });
+      _showProblem(problem);
       return;
     }
-    widget.state.connect(profile);
+    unawaited(widget.state.connectAndRemember(profile));
     if (!widget.embedded) {
       Navigator.of(context).pop();
     } else {
@@ -415,6 +471,9 @@ class _SetupDialogState extends State<SetupDialog> {
                   label: const Text('Recover access'),
                 ),
               ],
+              if (widget.state.sessionAuthenticated &&
+                  widget.state.devicePairing != null)
+                ManageDevicesButton(state: widget.state),
               if (isConnected || isUnavailable) ...[
                 OutlinedButton.icon(
                   key: const Key('local-host-rotate-credential'),
@@ -474,6 +533,8 @@ class _SetupDialogState extends State<SetupDialog> {
             Text(
               widget.privacyOnly
                   ? 'Choose whether Kinaiya may use only local/self-hosted models or also allow configured cloud providers.'
+                  : widget.state.usesPairingCode
+                  ? 'Pair this device once with a code from your Kinaiya host. It then signs in by itself until you sign it out or revoke it.'
                   : 'Kinaiya signs in automatically on this host. Use Recover access to pair a new browser, or Advanced connection for custom service URLs.',
               key: const ValueKey('setup-user-guide'),
               style: textTheme.bodyMedium?.copyWith(
@@ -482,7 +543,15 @@ class _SetupDialogState extends State<SetupDialog> {
             ),
             const SizedBox(height: 12),
             if (!widget.privacyOnly) ...[
-              _buildLocalHostCard(context),
+              if (widget.state.usesPairingCode)
+                PairDeviceCard(
+                  state: widget.state,
+                  code: _pairingCode,
+                  onPair: _handlePairDevice,
+                  onRetry: _retryLocalSignIn,
+                )
+              else
+                _buildLocalHostCard(context),
               Wrap(
                 alignment: WrapAlignment.spaceBetween,
                 crossAxisAlignment: WrapCrossAlignment.center,
@@ -564,10 +633,14 @@ class _SetupDialogState extends State<SetupDialog> {
                 const SizedBox(height: 16),
                 TextField(
                   controller: _token,
-                  decoration: const InputDecoration(
-                    labelText: 'Owner access token',
-                    helperText:
-                        'Export with kinaiya --data-dir <dir> owner-login (owner-login.txt) or use Load local access token. Memory only: never stored, logged, or put in URLs.',
+                  decoration: InputDecoration(
+                    labelText: widget.state.usesPairingCode
+                        ? 'Owner access token (instead of a code)'
+                        : 'Owner access token',
+                    helperMaxLines: 4,
+                    helperText: widget.state.usesPairingCode
+                        ? 'Needed only once, and only without a pairing code. The token itself is never stored.'
+                        : 'Export with kinaiya --data-dir <dir> owner-login (owner-login.txt) or use Load local access token. Memory only: never stored, logged, or put in URLs.',
                   ),
                   obscureText: true,
                   enableSuggestions: false,
@@ -625,7 +698,9 @@ class _SetupDialogState extends State<SetupDialog> {
                   ),
                 ],
               ],
-              if (_hasExistingMemoryToken && _token.text.isEmpty)
+              if (_hasExistingMemoryToken &&
+                  widget.state.connection?.deviceId == null &&
+                  _token.text.isEmpty)
                 Padding(
                   padding: const EdgeInsets.only(top: 6),
                   child: Text(

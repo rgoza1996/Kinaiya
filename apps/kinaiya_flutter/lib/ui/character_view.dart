@@ -4449,6 +4449,9 @@ class _CharacterViewState extends State<CharacterView> {
           : 'Waiting for the host to confirm Converse is sleeping.';
     }
     if (!_s.connected) {
+      if (_s.localRecoveryNeedsProof && _s.usesPairingCode) {
+        return 'Open Connect / Setup to pair this device with a one-time code.';
+      }
       if (_s.localRecoveryNeedsProof && _s.localSignInExchange != null) {
         return 'Open Connect / Setup and choose Recover access to pair this browser.';
       }

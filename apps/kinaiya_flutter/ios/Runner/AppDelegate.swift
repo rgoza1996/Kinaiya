@@ -1,4 +1,5 @@
 import Flutter
+import Security
 import UIKit
 
 @main
@@ -21,6 +22,74 @@ import UIKit
        let registrar = registry.registrar(forPlugin: DistributionPlugin.pluginKey) {
       DistributionPlugin.register(with: registrar)
     }
+    if !registry.hasPlugin(DeviceCredentialPlugin.pluginKey),
+       let registrar = registry.registrar(forPlugin: DeviceCredentialPlugin.pluginKey) {
+      DeviceCredentialPlugin.register(with: registrar)
+    }
+  }
+}
+
+/// Keeps this device's revocable host credential in the Keychain (#763).
+///
+/// One item, readable only while this device is unlocked and never synced or
+/// restored to another device. Failures never include the value.
+final class DeviceCredentialPlugin: NSObject, FlutterPlugin {
+  static let pluginKey = "KinaiyaDeviceCredentialPlugin"
+  private static let maxBytes = 8192
+  private static let item: [String: Any] = [
+    kSecClass as String: kSecClassGenericPassword,
+    kSecAttrService as String: "dev.kinaiya.device-credential-v1",
+    kSecAttrAccount as String: "device",
+  ]
+
+  static func register(with registrar: FlutterPluginRegistrar) {
+    let channel = FlutterMethodChannel(
+      name: "dev.kinaiya/device_credential_v1", binaryMessenger: registrar.messenger())
+    registrar.addMethodCallDelegate(DeviceCredentialPlugin(), channel: channel)
+  }
+
+  func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "read":
+      var query = Self.item
+      query[kSecReturnData as String] = true
+      var found: CFTypeRef?
+      let status = SecItemCopyMatching(query as CFDictionary, &found)
+      if status == errSecItemNotFound {
+        result(nil)
+      } else if status == errSecSuccess, let data = found as? Data,
+                let value = String(data: data, encoding: .utf8) {
+        result(value)
+      } else {
+        result(Self.unavailable)
+      }
+    case "write":
+      guard let value = call.arguments as? String,
+            let data = value.data(using: .utf8), data.count <= Self.maxBytes else {
+        result(Self.unavailable)
+        return
+      }
+      let content: [String: Any] = [
+        kSecValueData as String: data,
+        kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+      ]
+      var status = SecItemUpdate(Self.item as CFDictionary, content as CFDictionary)
+      if status == errSecItemNotFound {
+        status = SecItemAdd(
+          Self.item.merging(content) { _, new in new } as CFDictionary, nil)
+      }
+      result(status == errSecSuccess ? nil : Self.unavailable)
+    case "clear":
+      let status = SecItemDelete(Self.item as CFDictionary)
+      result(status == errSecSuccess || status == errSecItemNotFound ? nil : Self.unavailable)
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private static var unavailable: FlutterError {
+    FlutterError(
+      code: "credential_unavailable", message: "Secure storage is unavailable.", details: nil)
   }
 }
 

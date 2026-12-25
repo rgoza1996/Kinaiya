@@ -25,6 +25,7 @@ from packages.contracts.companion import (
     PairingRequest,
 )
 from packages.contracts.models import MAX_PLAYBACK_GENERATION
+from services.common.owner_signin import LocalSignInError
 from services.session.companion import CompanionError, CompanionStore
 
 BODY_LIMIT = 16 * 1024
@@ -55,11 +56,10 @@ def _loopback(host):
         return False
 
 
-def install_companion(app, store, auth, *, clock=None):
-    companion = CompanionStore(store, **({"clock": clock} if clock is not None else {}))
-    app.state.companion = companion
+def control_route(auth, label="Companion"):
+    """Shared origin, transport and size boundary for device-facing control routes."""
 
-    class CompanionRoute(APIRoute):
+    class ControlRoute(APIRoute):
         def get_route_handler(self):
             original = super().get_route_handler()
 
@@ -76,16 +76,16 @@ def install_companion(app, store, auth, *, clock=None):
                         and _loopback(request.client.host)
                         and _loopback(request.url.hostname or "")
                     ):
-                        raise HTTPException(403, "Companion control requires HTTPS or loopback")
+                        raise HTTPException(403, f"{label} control requires HTTPS or loopback")
                     allowed = {"after", "limit", "session_id", "device_id"}
                     if any(k not in allowed for k in request.query_params) or len(
                         request.query_params.multi_items()
                     ) != len(request.query_params):
-                        raise HTTPException(422, "Unsupported companion query parameters")
+                        raise HTTPException(422, f"Unsupported {label.lower()} query parameters")
                     raw = bytearray()
                     async for chunk in request.stream():
                         if len(raw) + len(chunk) > BODY_LIMIT:
-                            raise HTTPException(413, "Companion request exceeds16KiB")
+                            raise HTTPException(413, f"{label} request exceeds16KiB")
                         raw.extend(chunk)
                     request._body = bytes(raw)
                     if raw:
@@ -93,7 +93,7 @@ def install_companion(app, store, auth, *, clock=None):
                             request.headers.get("content-type", "").split(";")[0].strip()
                             != "application/json"
                         ):
-                            raise HTTPException(415, "Companion requests require JSON")
+                            raise HTTPException(415, f"{label} requests require JSON")
                         try:
                             request._json = json.loads(
                                 raw.decode("utf-8"),
@@ -101,23 +101,29 @@ def install_companion(app, store, auth, *, clock=None):
                                 parse_constant=_constant,
                             )
                         except (ValueError, RecursionError):
-                            raise HTTPException(422, "Invalid companion JSON") from None
+                            raise HTTPException(422, f"Invalid {label.lower()} JSON") from None
                     response = await original(request)
                     if len(response.body) > RESPONSE_LIMIT:
-                        raise HTTPException(503, "Companion response exceeds its bound")
+                        raise HTTPException(503, f"{label} response exceeds its bound")
                     response.headers["Cache-Control"] = "no-store"
                     return response
                 except RequestValidationError:
                     # Validation errors must never echo a redemption secret.
                     return JSONResponse(
                         status_code=422,
-                        content={"detail": "Invalid companion request"},
+                        content={"detail": f"Invalid {label.lower()} request"},
                         headers={"Cache-Control": "no-store"},
                     )
                 except CompanionError as exc:
                     return JSONResponse(
                         status_code=exc.status,
                         content={"detail": str(exc)},
+                        headers={"Cache-Control": "no-store"},
+                    )
+                except LocalSignInError as exc:
+                    return JSONResponse(
+                        status_code=exc.status_code,
+                        content={"detail": str(exc), "code": type(exc).__name__},
                         headers={"Cache-Control": "no-store"},
                     )
                 except HTTPException as exc:
@@ -129,7 +135,14 @@ def install_companion(app, store, auth, *, clock=None):
 
             return handle
 
-    router = APIRouter(prefix="/v1/companion", route_class=CompanionRoute)
+    return ControlRoute
+
+
+def install_companion(app, store, auth, *, clock=None):
+    companion = CompanionStore(store, **({"clock": clock} if clock is not None else {}))
+    app.state.companion = companion
+
+    router = APIRouter(prefix="/v1/companion", route_class=control_route(auth))
     owner = Depends(auth.require("owner"))
 
     def device_token(authorization: str = Header(default="")):
