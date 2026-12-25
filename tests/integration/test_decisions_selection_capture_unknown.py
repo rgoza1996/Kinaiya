@@ -6,6 +6,8 @@ from contextlib import asynccontextmanager
 import pytest
 import test_openrouter_decisions_selection as selection
 
+from packages.providers import decision_capture
+
 
 def hold_first_finish(monkeypatch, phase):
     original_environment = selection.environment
@@ -29,6 +31,7 @@ def hold_first_finish(monkeypatch, phase):
                 if phase == "after_commit":
                     response = await call_next(request)
                     assert response.status_code == 200
+                decision_capture.asyncio.expire()
                 try:
                     await asyncio.Event().wait()
                 finally:

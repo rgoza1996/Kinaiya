@@ -913,7 +913,9 @@ async def test_capture_dto_cannot_mutate_nested_outgoing_request(env, kind):
         await provider.close()
 
 
-async def test_error_capture_has_total_deadline_and_preserves_original_provider_error(env):
+async def test_error_capture_has_total_deadline_and_preserves_original_provider_error(
+    env, real_capture_limits
+):
     entry = source(env)
 
     class Stalled(httpx.AsyncByteStream):

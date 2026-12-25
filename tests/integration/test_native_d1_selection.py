@@ -466,7 +466,7 @@ async def test_selected_native_adapter_records_original_capture_and_routes_real_
 @pytest.mark.parametrize("committed_before_wait", [False, True])
 @pytest.mark.parametrize("cancel_facade", [False, True])
 async def test_native_capture_finish_keeps_original_http_through_slow_ack(
-    tmp_path, monkeypatch, committed_before_wait, cancel_facade
+    tmp_path, monkeypatch, capture_clock, committed_before_wait, cancel_facade
 ):
     """A bounded inspection facade cannot discard an already-observed response."""
     async with environment(tmp_path) as env:
@@ -539,6 +539,7 @@ async def test_native_capture_finish_keeps_original_http_through_slow_ack(
                 with pytest.raises(asyncio.CancelledError):
                     await original
             else:
+                capture_clock.expire()
                 result = await asyncio.wait_for(original, 2)
                 assert result["agent_route"] == "QUEUE_UNTIL_TASK_DONE"
             pending = rows(env)[0]
