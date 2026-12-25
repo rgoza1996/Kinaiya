@@ -31,6 +31,12 @@ from packages.contracts.models import (
     new_id,
 )
 from packages.contracts.models import window_agent_key as _stable_key
+from packages.contracts.speech_turns import (
+    AGENT_KIND,
+    DIRECTIVE_KIND,
+    SpeechAgentDecision,
+    SpeechDirective,
+)
 from packages.providers.decision_capture import _capture, capture_prompt_scope, capture_sources
 from packages.providers.disclosure import combine_scopes, scope_allowed, source_scope
 from services.decisions.prompts import DEFAULT_PROMPT, instructions, prompt_stamp
@@ -322,6 +328,7 @@ def _encode_request(
     task_history=(),
     *,
     window_contract_version=1,
+    source_sequence=None,
 ) -> str:
     return json.dumps(
         {
@@ -335,7 +342,13 @@ def _encode_request(
                 "revision": window.revision,
             },
             "context": [
-                {"kind": entry.kind, "text": _entry_text(entry)[:MAX_ENTRY_CHARS]}
+                {
+                    # Ordered turns (#744) route after Converse has answered.
+                    "kind": "conversation.converse.reply_to_latest"
+                    if source_sequence is not None and entry.sequence > source_sequence
+                    else entry.kind,
+                    "text": _entry_text(entry)[:MAX_ENTRY_CHARS],
+                }
                 for entry in entries
             ],
             "tasks": task_refs,
@@ -384,7 +397,12 @@ def build_window_request(
     )
     task_refs = _task_projection(included_tasks, provider_info=provider_info, limit=MAX_TASKS)
     body = _encode_request(
-        window, entries, task_refs, history_refs, window_contract_version=window_contract_version
+        window,
+        entries,
+        task_refs,
+        history_refs,
+        window_contract_version=window_contract_version,
+        source_sequence=source.sequence,
     )
     if len(body) > window_chars:
         # Overflow drops conversational history and folds active targets;
@@ -702,14 +720,51 @@ class WindowAgentDispatcher:
         return await self.journal.window_dispatches(session_id=session_id, decision_id=decision_id)
 
     @staticmethod
-    def _semantic_key(source):
+    def _semantic_key(source, entry):
         # One action for unchanged speech, even if task state changes the model's label.
+        # "Stop that and do this" has two: an urgent stop, then its later routing.
         return hashlib.sha256(
             json.dumps(
-                [source.epoch, source.payload.get("utterance_id"), source.payload.get("text")],
+                [
+                    source.epoch,
+                    source.payload.get("utterance_id"),
+                    source.payload.get("text"),
+                    *(["interrupt"] if entry.kind == DIRECTIVE_KIND else []),
+                ],
                 ensure_ascii=False,
             ).encode()
         ).hexdigest()
+
+    @staticmethod
+    def _decision(entry: JournalEntry) -> WindowDecision | None:
+        """Read the Agent action of a combined or an ordered (#744) decision."""
+        if entry.kind == "routing.window_decided":
+            return WindowDecision.model_validate(entry.payload)
+        if entry.kind == AGENT_KIND:
+            record = SpeechAgentDecision.model_validate(entry.payload)
+            route = record.agent_route
+            target, revision = record.target_task_id, record.expected_objective_revision
+            if route == "CLARIFY_FIRST":
+                return None
+        elif entry.kind == DIRECTIVE_KIND:
+            record = SpeechDirective.model_validate(entry.payload)
+            route = "INTERRUPT_CURRENT_TASK"
+            target, revision = record.interrupt_task_id, record.interrupt_objective_revision
+            if target is None:
+                return None
+        else:
+            return None
+        return WindowDecision(
+            decision_id=record.decision_id,
+            source_event_id=record.source_event_id,
+            source_sequence=record.source_sequence,
+            source_revision=record.source_revision,
+            conversation="IGNORE",  # Converse reads its own directive.
+            agent_route=route,
+            target_task_id=target,
+            expected_objective_revision=revision,
+            reason_code=record.reason_code,
+        )
 
     async def _record(
         self,
@@ -737,7 +792,7 @@ class WindowAgentDispatcher:
             "source_revision": decision.source_revision,
         }
         source = await self.journal.entry(decision.source_event_id)
-        payload["semantic_key"] = self._semantic_key(source)
+        payload["semantic_key"] = self._semantic_key(source, decision_seq)
         if native_task_id is not None:
             payload["native_task_id"] = native_task_id
         if native_task_state is not None:
@@ -871,10 +926,10 @@ class WindowAgentDispatcher:
         )
 
     async def _duplicate_applied(
-        self, receipts: list[JournalEntry], decision: WindowDecision, source: JournalEntry
+        self, decision: WindowDecision, source: JournalEntry, entry: JournalEntry
     ) -> bool:
         matching = await self.journal.window_dispatches(
-            session_id=source.session_id, semantic_key=self._semantic_key(source)
+            session_id=source.session_id, semantic_key=self._semantic_key(source, entry)
         )
         for entry in matching:
             prior = entry.payload if isinstance(entry.payload, dict) else {}
@@ -1120,11 +1175,11 @@ class WindowAgentDispatcher:
                 decided = await self.journal.entry(receipt.causes[0] if receipt.causes else "")
             except Exception:
                 continue
-            if decided.kind != "routing.window_decided":
-                continue
             try:
-                decision = WindowDecision.model_validate(decided.payload)
+                decision = self._decision(decided)
             except ValueError:
+                continue
+            if decision is None:
                 continue
             if not self.enabled:
                 await self._record(decision, decided, state="not_applied", reason="agent_disabled")
@@ -1176,14 +1231,14 @@ class WindowAgentDispatcher:
                 self.last_error = type(exc).__name__
 
     async def process(self, entry: JournalEntry):
-        if entry.kind != "routing.window_decided":
-            return None
         if entry.origin != "decisions":
             return None
         try:
-            decision = WindowDecision.model_validate(entry.payload)
+            decision = self._decision(entry)
         except ValueError as exc:
             self.last_error = type(exc).__name__
+            return None
+        if decision is None:
             return None
         if not self.enabled and self.external_agent is None:
             await self._record(decision, entry, state="not_applied", reason="agent_disabled")
@@ -1213,7 +1268,7 @@ class WindowAgentDispatcher:
         if await self._interrupt_fenced(source):
             await self._record(decision, entry, state="rejected", reason="later_interrupt")
             return None
-        if await self._duplicate_applied(receipts, decision, source):
+        if await self._duplicate_applied(decision, source, entry):
             await self._record(decision, entry, state="rejected", reason="duplicate_suppressed")
             return None
         if self.external_agent is not None:

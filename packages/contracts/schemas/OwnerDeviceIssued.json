@@ -1,0 +1,47 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "1.0",
+      "default": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "device_id": {
+      "pattern": "^[0-9a-f]{32}$",
+      "title": "Device Id",
+      "type": "string"
+    },
+    "session_token": {
+      "pattern": "^kny_sess_[A-Za-z0-9_-]{32,128}$",
+      "title": "Session Token",
+      "type": "string"
+    },
+    "expires_at": {
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "title": "Expires At",
+      "type": "integer"
+    },
+    "refresh_expires_at": {
+      "maximum": 9007199254740991,
+      "minimum": 0,
+      "title": "Refresh Expires At",
+      "type": "integer"
+    },
+    "refresh_token": {
+      "pattern": "^kny_refr_[A-Za-z0-9_-]{32,128}$",
+      "title": "Refresh Token",
+      "type": "string"
+    }
+  },
+  "required": [
+    "device_id",
+    "session_token",
+    "expires_at",
+    "refresh_expires_at",
+    "refresh_token"
+  ],
+  "title": "OwnerDeviceIssued",
+  "type": "object"
+}

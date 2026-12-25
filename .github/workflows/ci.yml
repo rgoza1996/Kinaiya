@@ -282,7 +282,7 @@ jobs:
       - name: Qualify Capture Mode with actual Dart and Converse owners
         working-directory: .
         run: python -m pytest -q tests/integration/test_capture_mode_dart.py
-      - run: node --test web/audio_bridge.test.js
+      - run: node --test web/audio_bridge.test.js web/credential_bridge.test.js
       - run: flutter build web --release --no-web-resources-cdn
       - name: Build foreground companion
         run: flutter build web --release --no-web-resources-cdn -t lib/companion_main.dart --output build/companion-web

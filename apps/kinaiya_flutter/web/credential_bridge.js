@@ -44,11 +44,14 @@ window.kinaiyaDeviceProof = (value) => new Promise(resolve => {
     database?.close();
     resolve(result);
   };
-  // A blocked upgrade or storage denial must leave a fresh launch usable.
+  // Storage that never answers must leave a fresh launch usable. Blocked and
+  // denied databases report that themselves, so this limit only needs to outlast
+  // a slow start: Flutter can hold the main thread for seconds, and giving up
+  // early makes a paired browser look unpaired.
   const timer = setTimeout(() => {
     try { transaction?.abort(); } catch (_) { /* already complete */ }
     finish();
-  }, 1500);
+  }, 10000);
   try {
     const open = window.indexedDB.open('kinaiya-device-v1', 1);
     open.onupgradeneeded = () => open.result.createObjectStore('pairing');
@@ -65,4 +68,10 @@ window.kinaiyaDeviceProof = (value) => new Promise(resolve => {
       } catch (_) { finish(); }
     };
   } catch (_) { finish(); }
+});
+
+window.kinaiyaForgetDeviceProof = () => new Promise((resolve, reject) => {
+  const request = window.indexedDB.deleteDatabase('kinaiya-device-v1');
+  request.onsuccess = () => resolve();
+  request.onerror = request.onblocked = () => reject(new Error('Pairing storage is busy'));
 });

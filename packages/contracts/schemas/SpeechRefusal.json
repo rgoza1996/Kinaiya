@@ -1,0 +1,72 @@
+{
+  "additionalProperties": false,
+  "description": "A terminal, visible failure of one step; it never selects a fallback.",
+  "properties": {
+    "contract": {
+      "const": "speech_turn.v1",
+      "title": "Contract",
+      "type": "string"
+    },
+    "stage": {
+      "enum": [
+        "directive",
+        "agent"
+      ],
+      "title": "Stage",
+      "type": "string"
+    },
+    "utterance_id": {
+      "pattern": "^[A-Za-z0-9_-]{1,128}$",
+      "title": "Utterance Id",
+      "type": "string"
+    },
+    "source_event_id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "title": "Source Event Id",
+      "type": "string"
+    },
+    "source_sequence": {
+      "maximum": 9007199254740991,
+      "minimum": 1,
+      "title": "Source Sequence",
+      "type": "integer"
+    },
+    "source_revision": {
+      "maximum": 9007199254740991,
+      "minimum": 1,
+      "title": "Source Revision",
+      "type": "integer"
+    },
+    "directive_event_id": {
+      "anyOf": [
+        {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Directive Event Id"
+    },
+    "reason_code": {
+      "pattern": "^[a-z0-9][a-z0-9_]{0,119}$",
+      "title": "Reason Code",
+      "type": "string"
+    }
+  },
+  "required": [
+    "contract",
+    "stage",
+    "utterance_id",
+    "source_event_id",
+    "source_sequence",
+    "source_revision",
+    "directive_event_id",
+    "reason_code"
+  ],
+  "title": "SpeechRefusal",
+  "type": "object"
+}

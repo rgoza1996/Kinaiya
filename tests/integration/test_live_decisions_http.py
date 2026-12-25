@@ -248,7 +248,7 @@ async def test_lost_original_ack_is_observed_without_replaying_inference_or_publ
 
 
 @pytest.fixture
-def held_currentness_entries(monkeypatch):
+def held_currentness_entries(monkeypatch, capture_clock):
     entry = JournalClient.entry
     held = []
 
@@ -256,6 +256,7 @@ def held_currentness_entries(monkeypatch):
         result = await entry(client, event_id)
         if not held:
             held.append(event_id)
+            capture_clock.expire()
             await asyncio.Event().wait()
         return result
 

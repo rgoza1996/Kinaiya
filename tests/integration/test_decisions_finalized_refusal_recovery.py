@@ -24,6 +24,7 @@ from packages.contracts.models import (
     Task,
     TaskState,
 )
+from packages.providers import decision_capture
 from packages.providers.decision_capture import (
     CaptureNativeUnavailable,
     DecisionCapture,
@@ -210,6 +211,7 @@ async def held_recovery_currentness(client, monkeypatch):
         result = await session_read(*args, **kwargs)
         if inside.get():
             entered.set()
+            decision_capture.asyncio.expire()
             await release.wait()
         return result
 

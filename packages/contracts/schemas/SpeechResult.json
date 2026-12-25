@@ -1,0 +1,52 @@
+{
+  "additionalProperties": false,
+  "description": "What Converse did with one directive, recorded at generation, not playback.",
+  "properties": {
+    "contract": {
+      "const": "speech_turn.v1",
+      "title": "Contract",
+      "type": "string"
+    },
+    "directive_event_id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "title": "Directive Event Id",
+      "type": "string"
+    },
+    "utterance_id": {
+      "pattern": "^[A-Za-z0-9_-]{1,128}$",
+      "title": "Utterance Id",
+      "type": "string"
+    },
+    "outcome": {
+      "enum": [
+        "generated",
+        "skipped",
+        "failed"
+      ],
+      "title": "Outcome",
+      "type": "string"
+    },
+    "reply_count": {
+      "maximum": 100000,
+      "minimum": 0,
+      "title": "Reply Count",
+      "type": "integer"
+    },
+    "reason_code": {
+      "pattern": "^[a-z0-9][a-z0-9_]{0,119}$",
+      "title": "Reason Code",
+      "type": "string"
+    }
+  },
+  "required": [
+    "contract",
+    "directive_event_id",
+    "utterance_id",
+    "outcome",
+    "reply_count",
+    "reason_code"
+  ],
+  "title": "SpeechResult",
+  "type": "object"
+}
