@@ -1,0 +1,21 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "1.0",
+      "default": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "refresh_token": {
+      "pattern": "^kny_refr_[A-Za-z0-9_-]{32,128}$",
+      "title": "Refresh Token",
+      "type": "string"
+    }
+  },
+  "required": [
+    "refresh_token"
+  ],
+  "title": "OwnerDeviceRenew",
+  "type": "object"
+}

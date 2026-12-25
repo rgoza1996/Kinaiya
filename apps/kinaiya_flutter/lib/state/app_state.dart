@@ -24,6 +24,7 @@ import '../artifacts/models.dart';
 import '../artifacts/media.dart';
 import '../config/connection.dart';
 import '../config/credential_picker.dart';
+import '../config/device_pairing.dart';
 import 'converse_handoff.dart';
 import 'native_audio_clip.dart';
 
@@ -58,11 +59,22 @@ class ChatMsg {
 }
 
 class AppState extends ChangeNotifier {
-  AppState({DateTime Function()? artifactNow, this.localSignInExchange})
-    : _artifactNow = artifactNow ?? DateTime.now;
+  AppState({
+    DateTime Function()? artifactNow,
+    this.localSignInExchange,
+    this.devicePairing,
+  }) : _artifactNow = artifactNow ?? DateTime.now;
   final DateTime Function() _artifactNow;
   KinaiyaClient Function(ConnectionProfile profile)? clientFactory;
   LocalSignInExchange? localSignInExchange;
+
+  /// Lets this device stay signed in and pair others. Null when unsupported.
+  final DevicePairing? devicePairing;
+  bool get usesPairingCode => devicePairing?.acceptsCode ?? false;
+
+  /// Outcome of remembering or signing out this device, when it needs saying.
+  String? deviceNotice;
+  Timer? _sessionRenewal;
   LocalHostSignInState localSignInState = LocalHostSignInState.idle;
   String? localSignInError;
   bool localRecoveryNeedsProof = false;
@@ -367,7 +379,7 @@ class AppState extends ChangeNotifier {
   bool _sameAgentBackend(ConnectionProfile a, ConnectionProfile b) =>
       a.sessionUrl == b.sessionUrl &&
       a.agentUrl == b.agentUrl &&
-      a.ownerToken == b.ownerToken;
+      a.ownerIdentity == b.ownerIdentity;
 
   /// Positive per-role provider verification plus disclosure consent.
   /// Local metadata (local == true with nonempty provider/model) allows
@@ -476,6 +488,8 @@ class AppState extends ChangeNotifier {
       openedFromConverseHandoff = false;
     }
     final generation = ++_connectionGeneration;
+    _sessionRenewal?.cancel();
+    deviceNotice = null;
     connection = profile;
     _preferredBackendProfile = profile.backendProfile;
     _decisionsModelOptionsRead++;
@@ -546,8 +560,126 @@ class AppState extends ChangeNotifier {
         ? LocalHostSignInState.connected
         : LocalHostSignInState.unavailable;
     localSignInError = verified ? null : connectionError;
+    if (sessionAuthenticated && result.deviceId != null) {
+      _scheduleSessionRenewal();
+    }
     notifyListeners();
     return verified;
+  }
+
+  /// Host sessions last 8 hours. Elapsed time on this device's own clock avoids
+  /// trusting the host's, and checking each minute covers a phone that slept.
+  static const _renewAfter = Duration(hours: 7);
+
+  void _scheduleSessionRenewal() {
+    final startedAt = _artifactNow();
+    final generation = _connectionGeneration;
+    var renewing = false;
+    _sessionRenewal?.cancel();
+    _sessionRenewal = Timer.periodic(const Duration(minutes: 1), (timer) async {
+      final age = _artifactNow().difference(startedAt);
+      if (renewing || age < _renewAfter) return;
+      // Reconnecting drops in-flight replies, so wait while the session lasts.
+      if ((busyAgent || busyConverse) &&
+          age < _renewAfter + const Duration(minutes: 50)) {
+        return;
+      }
+      renewing = true;
+      try {
+        final result = await localSignInExchange!();
+        if (generation != _connectionGeneration) return;
+        await _applyLocalSession(result, connection!.backendProfile, null);
+      } on LocalSignInException catch (error) {
+        if (generation != _connectionGeneration || !error.proofRejected) return;
+        timer.cancel();
+        disconnect();
+        localSignInState = LocalHostSignInState.unavailable;
+        localRecoveryNeedsProof = true;
+        localSignInError = error.message;
+        notifyListeners();
+      } catch (_) {
+        // Unreachable host: keep the current session and try again.
+      } finally {
+        renewing = false;
+      }
+    });
+  }
+
+  /// Connects with a manually entered owner token, then pairs this device so
+  /// the token is not needed again. The token itself is never stored.
+  Future<void> connectAndRemember(ConnectionProfile profile) async {
+    await connect(profile);
+    final pairing = devicePairing;
+    if (pairing == null ||
+        profile.deviceId != null ||
+        profile.ownerToken.startsWith('kny_sess_') ||
+        !identical(connection, profile) ||
+        !sessionAuthenticated) {
+      return;
+    }
+    String? notice;
+    try {
+      await pairing.remember(profile);
+    } on LocalSignInException catch (error) {
+      notice = 'Connected, but not remembered: ${error.message}';
+    } catch (_) {
+      notice = 'Connected, but this device could not be remembered.';
+    }
+    if (!identical(connection, profile)) return;
+    deviceNotice = notice;
+    notifyListeners();
+  }
+
+  /// Signs in at [target] with a one-time code and stays signed in.
+  Future<bool> pairDevice(String code, ConnectionProfile target) {
+    deviceNotice = null;
+    return recoverAccess(
+      authorizationProof: code,
+      backendProfile: target.backendProfile,
+      customRecovery: (code) => devicePairing!.pair(code, target),
+    );
+  }
+
+  /// Deletes this device's credential and revokes it on the host if reachable.
+  Future<void> forgetDevice() async {
+    final pairing = devicePairing;
+    final owner = connection;
+    if (pairing == null) return;
+    var revoked = false;
+    try {
+      // Identify this device by its own credential, however it connected.
+      final session = await pairing.signIn();
+      await pairing.revoke(
+        session.toConnectionProfile(
+          backendProfile: owner?.backendProfile ?? _preferredBackendProfile,
+        ),
+        session.deviceId!,
+      );
+      revoked = true;
+    } on LocalSignInException catch (error) {
+      revoked = error.proofRejected; // The host already dropped it.
+    } catch (_) {
+      // Unreachable host: still remove the local credential.
+    }
+    String? notice;
+    try {
+      await pairing.forget();
+      if (!revoked) {
+        notice =
+            'Signed out here, but the host could not be reached. Revoke this device from another signed-in device.';
+      }
+    } catch (_) {
+      notice = 'The saved credential could not be deleted. Try again.';
+    }
+    disconnect();
+    // Forget in-memory authority too, so Connect cannot silently reuse it.
+    connection = null;
+    connectionError = null;
+    localSignInState = LocalHostSignInState.unavailable;
+    localRecoveryNeedsProof = true;
+    localSignInError = null;
+    deviceNotice = notice;
+    notifyListeners();
   }
 
   /// Exchanges a trusted local handoff for an in-memory owner session without
@@ -2246,6 +2378,7 @@ class AppState extends ChangeNotifier {
     _saveAgentWorkspace();
     _invalidateAgentWorkspace();
     _connectionGeneration++;
+    _sessionRenewal?.cancel();
     _decisionsModelOptionsRead++;
     decisionsModelOptions = null;
     decisionsModelOptionsLoading = false;
@@ -2297,6 +2430,7 @@ class AppState extends ChangeNotifier {
     decisionsModelOptionsStatus = 'Decisions model options are disconnected.';
     _noticesPoll?.cancel();
     _resourcesPoll?.cancel();
+    _sessionRenewal?.cancel();
     client?.close();
     _noticeEvents.close();
     _windowEvents.close();

@@ -7,7 +7,11 @@ cannot manufacture runtime evidence by emitting JSON or claiming success.
 
 Service credentials are distinct random secrets in a mode-0600 local file. Services
 bind loopback by default. Browsers need an explicitly permitted origin. This initial
-single-owner deployment does not claim multi-user authorization or mobile pairing.
+single-owner deployment does not claim multi-user authorization.
+
+A paired owner device holds full owner authority through its own revocable credential.
+A stolen unlocked device can use it until the owner revokes that device or rotates the
+owner credential. [ADR0113](../adr/0113-owner-device-pairing.md) records the boundaries.
 The device administrator can modify installed software. That is outside the boundary.
 
 Generated code must execute in an OS sandbox with no core/evaluation/credential mounts,

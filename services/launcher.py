@@ -1521,6 +1521,26 @@ def owner_login(args):
     )
 
 
+def pair_device(args):
+    """Print a short-lived single-use pairing code; the owner credential stays on the host."""
+    from services.common.owner_devices import OwnerDevices
+
+    if not (args.data_dir / "service-tokens.json").exists():
+        raise SystemExit(
+            f"kinaiya: No host credentials in {args.data_dir}. Run 'kinaiya setup' first, "
+            "or pass the host's --data-dir."
+        )
+    issued = OwnerDevices(args.data_dir).issue_code()
+    if args.json:
+        print(json.dumps(issued))
+        return
+    print(
+        f"Pairing code: {issued['pairing_code']}\n"
+        "On the new device, open Options > Connection and enter this code.\n"
+        "It works once and expires in 5 minutes. A new code replaces it."
+    )
+
+
 async def direct_agent(args):
     config = load_config(args.config or args.data_dir / "config.json")
     tokens = load_or_create_tokens(args.data_dir)
@@ -1602,6 +1622,8 @@ def build_parser():
     commands.add_parser("init")
     login = commands.add_parser("owner-login", help="Export an owner-only browser credential file")
     login.add_argument("--output", type=Path)
+    pair = commands.add_parser("pair", help="Show a one-time code that signs in another device")
+    pair.add_argument("--json", action="store_true", help="Emit the code as JSON")
     server = commands.add_parser("serve")
     server.add_argument("service", choices=[*PORTS, "all", "host"])
     server.add_argument("--port", type=int)
@@ -1697,6 +1719,8 @@ def main(argv=None):
         initialize(args)
     elif args.command == "owner-login":
         owner_login(args)
+    elif args.command == "pair":
+        pair_device(args)
     elif args.command == "serve":
         if os.environ.get("KINAIYA_INSTALL_ROOT"):
             from services.distribution.cli import chosen_layout

@@ -16,5 +16,8 @@ class MainActivity : FlutterActivity() {
     if (!flutterEngine.plugins.has(DistributionPlugin::class.java)) {
       flutterEngine.plugins.add(DistributionPlugin())
     }
+    if (!flutterEngine.plugins.has(DeviceCredentialPlugin::class.java)) {
+      flutterEngine.plugins.add(DeviceCredentialPlugin())
+    }
   }
 }

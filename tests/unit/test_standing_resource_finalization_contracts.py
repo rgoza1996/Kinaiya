@@ -389,6 +389,17 @@ def schema_pin():
     }
     # #558 independently pins this exact additive host-prompt schema.
     additive |= {"DecisionsPromptConfig"}
+    # #763 adds exactly these seven owner device records; their complete bytes are
+    # pinned in test_owner_device_pairing.
+    additive |= {
+        "OwnerPairingIssued",
+        "OwnerPairingRedeem",
+        "OwnerDeviceRenew",
+        "OwnerDeviceSession",
+        "OwnerDeviceIssued",
+        "OwnerDevice",
+        "OwnerDevicePage",
+    }
     # #566 adds exactly this readiness record. Pin its complete bytes before
     # excluding it; every original184 schema byte remains in the old digest.
     assert (

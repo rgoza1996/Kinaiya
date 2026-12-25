@@ -1139,6 +1139,9 @@ def create_app(
     from services.session.companion_api import install_companion
 
     install_companion(app, store, auth, clock=companion_clock)
+    from services.session.owner_devices_api import install_owner_devices
+
+    install_owner_devices(app, auth)
     from services.session.decisions_api import install_decisions
 
     install_decisions(app, store, auth)

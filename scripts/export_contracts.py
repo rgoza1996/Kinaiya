@@ -47,6 +47,7 @@ from packages.contracts import (
     memory_context,
     memory_operations,
     models,
+    owner_devices,
     speech_turns,
     standing_admission,
     standing_closure,
@@ -72,6 +73,7 @@ target.mkdir(parents=True, exist_ok=True)
 for module in (
     models,
     companion,
+    owner_devices,
     memory,
     memory_catalog,
     memory_context,
