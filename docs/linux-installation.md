@@ -48,6 +48,10 @@ kinaiya web           # http://127.0.0.1:8780 with automatic local launch handof
     browser exchanges its origin-scoped device proof for a fresh owner session.
     Only the device proof is stored in IndexedDB. Owner and session bearers stay
     in memory. [#740](https://github.com/rgoza1996/Kinaiya/issues/740)
+  - **Another device.** Run `kinaiya pair`, or choose **Pair or manage devices** in a
+    signed-in app, then enter the code on the new device. Each device stays signed in
+    with its own credential until you revoke it.
+    [Device pairing](adr/0113-owner-device-pairing.md)
   - **Recover access** reuses an available pairing or launch handoff. If this
     browser has neither, select the temporary file at the path shown in the
     dialog or your exported `owner-login.txt`. The app verifies and applies the
@@ -323,6 +327,7 @@ has not been established by this change; owner artwork review remains a gate.
 ```sh
 kinaiya start        # launches host services and matching web UI with automatic local sign-in
 kinaiya web          # matching release's prebuilt assets, 127.0.0.1:8780 only
+kinaiya pair         # one-time code that signs in a phone or another device
 kinaiya owner-login  # exports owner sign-in to a new mode-0600 local file
 kinaiya auth rotate-owner  # replaces owner credential, invalidating prior sessions and handoffs
 ```
@@ -335,7 +340,8 @@ in memory. If the handoff window expires or access is interrupted, the GUI provi
 selecting `service-tokens.json` or generating a local challenge). For potentially compromised
 credentials, **Replace owner credential** in the GUI or `kinaiya auth rotate-owner` in the CLI
 atomically rotates the credential, increments the epoch, and invalidates all existing sessions.
-Do not give owner credentials to companions or mobile clients. General companion pairing
+Do not copy owner credentials to companions or mobile clients; pair the owner app with
+`kinaiya pair` instead. General companion pairing
 and remote deployment require separate explicit authorization; do not expose loopback servers
 on a public interface.
 

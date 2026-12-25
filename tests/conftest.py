@@ -20,6 +20,46 @@ from packages.contracts.agent_submit import (
     submit_request,
 )
 from packages.contracts.models import AppendRequest, Session
+from packages.providers import decision_capture
+from services.decisions import runtime as decisions_runtime
+
+
+class CaptureClock:
+    """Stand in for `asyncio` where Decisions capture limits a journal call to 0.5 s.
+
+    A stalled machine must not reach that limit in a test about something else (#771).
+    A test that holds a call to reach the limit expires it at that moment instead.
+    """
+
+    def __init__(self):
+        self.limits = []
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+    def timeout(self, delay):
+        if delay != 0.5:
+            return asyncio.timeout(delay)
+        self.limits.append(asyncio.timeout(30))
+        return self.limits[-1]
+
+    def expire(self):
+        """End the limit that is running now, exactly as if its time had passed."""
+        self.limits[-1].reschedule(asyncio.get_running_loop().time())
+
+
+@pytest.fixture
+def real_capture_limits():
+    """Request this to keep the real 0.5 s limits."""
+
+
+@pytest.fixture(autouse=True)
+def capture_clock(request, monkeypatch):
+    clock = CaptureClock()
+    if "real_capture_limits" not in request.fixturenames:
+        monkeypatch.setattr(decision_capture, "asyncio", clock)
+        monkeypatch.setattr(decisions_runtime, "asyncio", clock)
+    return clock
 
 
 def _snapshot(value):

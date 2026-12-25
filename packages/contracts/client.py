@@ -1083,10 +1083,40 @@ class JournalClient:
         response.raise_for_status()
         return JournalEntry.model_validate(response.json()) if response.json() is not None else None
 
-    async def pending_windows(self, *, limit=100):
-        response = await self.http.get("/v1/transcript/windows/pending", params={"limit": limit})
+    async def pending_windows(self, *, limit=100, ordered=False):
+        response = await self.http.get(
+            "/v1/transcript/windows/pending",
+            params={"limit": limit, **({"ordered": True} if ordered else {})},
+        )
         response.raise_for_status()
         return [JournalEntry.model_validate(value) for value in response.json()]
+
+    async def speech_directed(self, source_event_id):
+        response = await self.http.get(
+            "/v1/transcript/speech/directed", params={"source_event_id": source_event_id}
+        )
+        response.raise_for_status()
+        return JournalEntry.model_validate(response.json()) if response.json() is not None else None
+
+    async def pending_speech_directives(self, *, limit=100):
+        response = await self.http.get("/v1/transcript/speech/pending", params={"limit": limit})
+        response.raise_for_status()
+        return [JournalEntry.model_validate(value) for value in response.json()]
+
+    async def speech_route_state(self, directive_event_id):
+        response = await self.http.get(
+            "/v1/transcript/speech/route-state",
+            params={"directive_event_id": directive_event_id},
+        )
+        response.raise_for_status()
+        state = response.json()
+        for name in ("window", "result"):
+            if state[name] is not None:
+                state[name] = JournalEntry.model_validate(state[name])
+        state["replies"] = [JournalEntry.model_validate(value) for value in state["replies"]]
+        if type(state["superseded"]) is not bool or type(state["duplicate"]) is not bool:
+            raise ValueError("Invalid native speech routing state")
+        return state
 
     async def window_classification_attempts(self, source_event_id):
         response = await self.http.get(

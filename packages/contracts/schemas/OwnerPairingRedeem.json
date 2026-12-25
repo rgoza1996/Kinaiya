@@ -1,0 +1,29 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "1.0",
+      "default": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "code": {
+      "maxLength": 32,
+      "minLength": 8,
+      "title": "Code",
+      "type": "string"
+    },
+    "device_name": {
+      "maxLength": 60,
+      "minLength": 1,
+      "title": "Device Name",
+      "type": "string"
+    }
+  },
+  "required": [
+    "code",
+    "device_name"
+  ],
+  "title": "OwnerPairingRedeem",
+  "type": "object"
+}

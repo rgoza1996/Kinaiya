@@ -1,7 +1,7 @@
 /// Connection profiles and URL validation.
 ///
-/// Owner and session bearers stay in memory. A paired loopback browser can
-/// remember a separate revocable device proof for session renewal.
+/// Owner and session bearers stay in memory. A paired device can remember a
+/// separate revocable device credential for session renewal.
 library;
 
 import 'dart:convert';
@@ -16,6 +16,7 @@ import 'service_root.dart';
 const String defaultSessionUrl = 'http://127.0.0.1:8760';
 const String defaultAgentUrl = 'http://127.0.0.1:8761';
 const String defaultConverseUrl = 'http://127.0.0.1:8762';
+const String defaultDecisionsUrl = 'http://127.0.0.1:8763';
 const String localSignInPath = '/__kinaiya/local-signin';
 const String localRefreshPath = '/__kinaiya/refresh-session';
 const String localRecoveryChallengePath = '/__kinaiya/recovery/challenge';
@@ -41,6 +42,7 @@ class LocalSignInException implements Exception {
     'LocalSignInDenied',
     'LocalSignInExpired',
     'LocalSignInStale',
+    'DeviceNotPaired',
   }.contains(code);
 
   @override
@@ -63,6 +65,8 @@ class LocalSignInResult {
     this.converseEnabled = false,
     this.ownerEpoch,
     this.newOwnerToken,
+    this.deviceId,
+    this.loopbackOnly = true,
   });
 
   factory LocalSignInResult.fromJson(Map<String, Object?> json) {
@@ -105,6 +109,7 @@ class LocalSignInResult {
       newOwnerToken: rawNewOwner is String && rawNewOwner.trim().isNotEmpty
           ? rawNewOwner.trim()
           : null,
+      deviceId: json['device_id'] as String?,
     );
   }
 
@@ -117,7 +122,14 @@ class LocalSignInResult {
   final int? ownerEpoch;
   final String? newOwnerToken;
 
-  /// Builds a loopback-validated [ConnectionProfile] while preserving the
+  /// Stable across renewals of one paired device.
+  final String? deviceId;
+
+  /// The launch host may name only loopback services. A paired device uses the
+  /// addresses its owner entered, which may also be HTTPS.
+  final bool loopbackOnly;
+
+  /// Builds a validated [ConnectionProfile] while preserving the
   /// caller's [backendProfile] disclosure setting.
   ConnectionProfile toConnectionProfile({
     BackendProfile backendProfile = BackendProfile.clean,
@@ -129,8 +141,11 @@ class LocalSignInResult {
       decisionsUrl: decisionsUrl,
       ownerToken: ownerToken,
       backendProfile: backendProfile,
+      deviceId: deviceId,
     );
-    final problem = profile.validateLoopbackOnly();
+    final problem = loopbackOnly
+        ? profile.validateLoopbackOnly()
+        : profile.validate();
     if (problem != null) {
       throw FormatException(problem);
     }
@@ -360,6 +375,7 @@ class ConnectionProfile {
     String? decisionsUrl,
     required this.ownerToken,
     this.backendProfile = BackendProfile.clean,
+    this.deviceId,
   }) : sessionUrl = serviceRootOrOriginal(sessionUrl),
        agentUrl = serviceRootOrOriginal(agentUrl),
        converseUrl = serviceRootOrOriginal(converseUrl),
@@ -376,6 +392,21 @@ class ConnectionProfile {
   final String ownerToken;
   final BackendProfile backendProfile;
 
+  /// Set when [ownerToken] is a renewable session of a paired device.
+  final String? deviceId;
+
+  /// Who this connection acts as; unchanged when a paired device renews.
+  String get ownerIdentity => deviceId ?? ownerToken;
+
+  ConnectionProfile withToken(String token) => ConnectionProfile(
+    sessionUrl: sessionUrl,
+    agentUrl: agentUrl,
+    converseUrl: converseUrl,
+    decisionsUrl: decisionsUrl,
+    ownerToken: token,
+    backendProfile: backendProfile,
+  );
+
   static ConnectionProfile defaults() => ConnectionProfile(
     sessionUrl: defaultSessionUrl,
     agentUrl: defaultAgentUrl,
@@ -383,8 +414,8 @@ class ConnectionProfile {
     ownerToken: '',
   );
 
-  /// Human-readable problem, or null when usable.
-  String? validate() {
+  /// Human-readable problem with an address, or null when all are usable.
+  String? validateUrls() {
     for (final entry in <MapEntry<String, String>>[
       MapEntry('Session URL', sessionUrl),
       MapEntry('Agent URL', agentUrl),
@@ -394,6 +425,13 @@ class ConnectionProfile {
       final problem = validateServiceUrl(entry.value);
       if (problem != null) return '${entry.key}: $problem';
     }
+    return null;
+  }
+
+  /// Human-readable problem, or null when usable.
+  String? validate() {
+    final problem = validateUrls();
+    if (problem != null) return problem;
     if (ownerToken.isEmpty) {
       return 'Owner access token is required. Export your owner token with '
           'kinaiya --data-dir <dir> owner-login (writes owner-login.txt) '

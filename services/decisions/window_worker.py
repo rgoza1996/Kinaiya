@@ -39,6 +39,18 @@ MAX_ATTEMPTS = 2
 RETRY_DELAY = 0.35
 
 
+def failure_reason(exc):
+    if not isinstance(exc, ProviderError):
+        return type(exc).__name__
+    if "HTTP 402;" in str(exc):
+        return "provider_budget_refused"
+    if "token budget" in str(exc):
+        return "provider_output_limit"
+    if isinstance(exc, ProviderRefusal):
+        return classification_refusal_reason(exc)
+    return "provider_unavailable"
+
+
 class JournalUnavailable(Exception):
     """Native journal failures are not terminal classifier dispositions."""
 
@@ -138,7 +150,16 @@ class WindowDecisionsWorker:
         if age > self.max_age:
             await self.status(source, "expired", "classification_age_limit")
             return False
-        return await self._native("window_decision", source.event_id) is None
+        return not await self._decided(source)
+
+    async def _decided(self, source):
+        return await self._native("window_decision", source.event_id) is not None
+
+    async def _pending(self):
+        return await self._native("pending_windows", limit=100)
+
+    async def _failed(self, source, reason):
+        await self.status(source, "error", reason)
 
     async def classify(self, source, *, attempt=None):
         with (
@@ -189,8 +210,15 @@ class WindowDecisionsWorker:
         window = SpeechWindow.model_validate(source.payload)
         await self.status(source, "classifying", "content_window", attempt=attempt)
         source, window = await self._scoped_source(source, window)
+        labels, reused, started = await self._evaluate(source, window, attempt=attempt)
+        if not await self._ready(source):
+            return
+        await self._publish(source, window, labels, reused, (time.monotonic() - started) * 1000)
+
+    async def _evaluate(self, source, window, *, attempt=None, replies=()):
+        """Ask for all labels once; `replies` follow the source in the same turn."""
         recent = await self._native("recent", session_id=source.session_id, limit=100)
-        context = await self._resolve_context(source, window, recent)
+        context = [*await self._resolve_context(source, window, recent), *replies]
         external_target = (
             self.external_agent.routing_target(source) if self.external_agent else None
         )
@@ -385,8 +413,9 @@ class WindowDecisionsWorker:
                 "target_task_id": None,
                 "expected_objective_revision": None,
             }
-        if not await self._ready(source):
-            return
+        return labels, reused, started
+
+    async def _publish(self, source, window, labels, reused, classifier_ms):
         decision = WindowDecision(
             **labels,
             classification_reused=reused,
@@ -394,7 +423,7 @@ class WindowDecisionsWorker:
             source_sequence=source.sequence,
             source_revision=window.revision,
             decision_id="window-" + hashlib.sha256(source.event_id.encode()).hexdigest()[:32],
-            classifier_ms=(time.monotonic() - started) * 1000,
+            classifier_ms=classifier_ms,
         )
         await self._native(
             "append",
@@ -417,7 +446,7 @@ class WindowDecisionsWorker:
                 return
             attempts = await self._native("window_classification_attempts", source.event_id)
             if attempts >= MAX_ATTEMPTS:
-                await self.status(source, "error", "classification_attempts_exhausted")
+                await self._failed(source, "classification_attempts_exhausted")
                 return
             if attempts:
                 # A restart may leave an uncertain admitted request. Count it
@@ -446,19 +475,10 @@ class WindowDecisionsWorker:
             self.last_error = "journal_unavailable"
             await asyncio.sleep(RETRY_DELAY)
         except Exception as exc:
-            reason = type(exc).__name__
-            if isinstance(exc, ProviderError):
-                if "HTTP 402;" in str(exc):
-                    reason = "provider_budget_refused"
-                elif "token budget" in str(exc):
-                    reason = "provider_output_limit"
-                elif isinstance(exc, ProviderRefusal):
-                    reason = classification_refusal_reason(exc)
-                else:
-                    reason = "provider_unavailable"
+            reason = failure_reason(exc)
             self.last_error = reason
             try:
-                await self.status(source, "error", reason)
+                await self._failed(source, reason)
             except Exception:
                 pass
 
@@ -470,7 +490,7 @@ class WindowDecisionsWorker:
         # The journal owns the backlog. This bounded cache may be rebuilt or
         # interrupted without forgetting unadmitted work. Completed/error
         # receipts are excluded before capacity is allocated; busy is transient.
-        entries = await self._native("pending_windows", limit=100)
+        entries = await self._pending()
         self.pending.clear()
         for source in entries:
             try:

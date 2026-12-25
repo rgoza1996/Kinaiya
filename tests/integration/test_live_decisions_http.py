@@ -11,7 +11,6 @@ from packages.contracts.live_decisions_attempts import (
     LiveDecisionsAttemptLookup,
     LiveDecisionsPublication,
 )
-from packages.providers import decision_capture
 from packages.providers.decision_capture import CaptureNativeUnavailable, decision_attempt
 from packages.providers.live_decision_admission import NativeLiveDecisionAttempt
 from packages.providers.text import CompatibleTextProvider
@@ -105,14 +104,6 @@ def response():
             ]
         }
     ).encode()
-
-
-@pytest.fixture(autouse=True)
-def unhurried(request, monkeypatch):
-    """Only the test of the currentness limit may depend on how fast this machine is (#771)."""
-    limit = "test_pre_admission_read_timeout_does_not_count_as_a_lost_finish_ack"
-    if request.node.originalname != limit:
-        monkeypatch.setattr(decision_capture, "CURRENT_CHECK_S", 30)
 
 
 async def classify_once(live, journal, settings, holder):
@@ -257,7 +248,7 @@ async def test_lost_original_ack_is_observed_without_replaying_inference_or_publ
 
 
 @pytest.fixture
-def held_currentness_entries(monkeypatch):
+def held_currentness_entries(monkeypatch, capture_clock):
     entry = JournalClient.entry
     held = []
 
@@ -265,6 +256,7 @@ def held_currentness_entries(monkeypatch):
         result = await entry(client, event_id)
         if not held:
             held.append(event_id)
+            capture_clock.expire()
             await asyncio.Event().wait()
         return result
 

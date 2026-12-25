@@ -389,6 +389,17 @@ def schema_pin():
     }
     # #558 independently pins this exact additive host-prompt schema.
     additive |= {"DecisionsPromptConfig"}
+    # #763 adds exactly these seven owner device records; their complete bytes are
+    # pinned in test_owner_device_pairing.
+    additive |= {
+        "OwnerPairingIssued",
+        "OwnerPairingRedeem",
+        "OwnerDeviceRenew",
+        "OwnerDeviceSession",
+        "OwnerDeviceIssued",
+        "OwnerDevice",
+        "OwnerDevicePage",
+    }
     # #566 adds exactly this readiness record. Pin its complete bytes before
     # excluding it; every original184 schema byte remains in the old digest.
     assert (
@@ -582,6 +593,14 @@ def schema_pin():
     # #623's five-outcome records have an independent two-file byte pin.
     # Keep the original184 family and its expected digest unchanged.
     additive |= {"LiveWindowLabels", "LiveWindowDecision"}
+    # #744's five ordered speech-turn records have an independent byte pin.
+    additive |= {
+        "SpeechTurn",
+        "SpeechDirective",
+        "SpeechResult",
+        "SpeechAgentDecision",
+        "SpeechRefusal",
+    }
     # Passive journal wake metadata has its own three-file export pin.
     additive |= {"JournalWakeCursor", "JournalWakeWait", "JournalWakeObservation"}
     # Version2 live source/capture pairs have an independent seven-file byte pin.
