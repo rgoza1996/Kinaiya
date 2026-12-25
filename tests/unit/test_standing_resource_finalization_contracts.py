@@ -593,6 +593,14 @@ def schema_pin():
     # #623's five-outcome records have an independent two-file byte pin.
     # Keep the original184 family and its expected digest unchanged.
     additive |= {"LiveWindowLabels", "LiveWindowDecision"}
+    # #744's five ordered speech-turn records have an independent byte pin.
+    additive |= {
+        "SpeechTurn",
+        "SpeechDirective",
+        "SpeechResult",
+        "SpeechAgentDecision",
+        "SpeechRefusal",
+    }
     # Passive journal wake metadata has its own three-file export pin.
     additive |= {"JournalWakeCursor", "JournalWakeWait", "JournalWakeObservation"}
     # Version2 live source/capture pairs have an independent seven-file byte pin.

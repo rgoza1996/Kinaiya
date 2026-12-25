@@ -1,0 +1,126 @@
+{
+  "additionalProperties": false,
+  "description": "Decisions' first step: conversation timing, plus an optional urgent stop.\n\n`evidence` states what the model was actually given. A transcript-only model\nis never recorded as having judged the original audio.",
+  "properties": {
+    "contract": {
+      "const": "speech_turn.v1",
+      "title": "Contract",
+      "type": "string"
+    },
+    "decision_id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "title": "Decision Id",
+      "type": "string"
+    },
+    "utterance_id": {
+      "pattern": "^[A-Za-z0-9_-]{1,128}$",
+      "title": "Utterance Id",
+      "type": "string"
+    },
+    "source_event_id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "title": "Source Event Id",
+      "type": "string"
+    },
+    "source_sequence": {
+      "maximum": 9007199254740991,
+      "minimum": 1,
+      "title": "Source Sequence",
+      "type": "integer"
+    },
+    "source_revision": {
+      "maximum": 9007199254740991,
+      "minimum": 1,
+      "title": "Source Revision",
+      "type": "integer"
+    },
+    "evidence": {
+      "enum": [
+        "original_audio",
+        "original_audio_and_transcript",
+        "transcript"
+      ],
+      "title": "Evidence",
+      "type": "string"
+    },
+    "transcript_event_id": {
+      "anyOf": [
+        {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Transcript Event Id"
+    },
+    "conversation": {
+      "enum": [
+        "IGNORE",
+        "WAIT_FOR_NEXT_WINDOW",
+        "RESPOND_INTERRUPT_USER",
+        "RESPOND_WITHOUT_INTERRUPTING_USER",
+        "WAIT_WITH_BACKCHANNEL"
+      ],
+      "title": "Conversation",
+      "type": "string"
+    },
+    "interrupt_task_id": {
+      "anyOf": [
+        {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Interrupt Task Id"
+    },
+    "interrupt_objective_revision": {
+      "anyOf": [
+        {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Interrupt Objective Revision"
+    },
+    "reason_code": {
+      "pattern": "^[a-z0-9][a-z0-9_]{0,119}$",
+      "title": "Reason Code",
+      "type": "string"
+    },
+    "classifier_ms": {
+      "minimum": 0,
+      "title": "Classifier Ms",
+      "type": "number"
+    }
+  },
+  "required": [
+    "contract",
+    "decision_id",
+    "utterance_id",
+    "source_event_id",
+    "source_sequence",
+    "source_revision",
+    "evidence",
+    "transcript_event_id",
+    "conversation",
+    "interrupt_task_id",
+    "interrupt_objective_revision",
+    "reason_code",
+    "classifier_ms"
+  ],
+  "title": "SpeechDirective",
+  "type": "object"
+}

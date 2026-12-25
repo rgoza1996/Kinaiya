@@ -48,6 +48,7 @@ from packages.contracts import (
     memory_operations,
     models,
     owner_devices,
+    speech_turns,
     standing_admission,
     standing_closure,
     standing_dispatch,
@@ -126,6 +127,12 @@ for name in ("JournalWakeCursor", "JournalWakeWait", "JournalWakeObservation"):
 for name in ("LiveWindowLabels", "LiveWindowDecision"):
     cls = getattr(live_decisions, name)
     (target / f"{name}.json").write_text(json.dumps(cls.model_json_schema(), indent=2) + "\n")
+
+# Ordered speech-turn records (#744) are additive to both window contracts.
+for cls in speech_turns.SPEECH_TURN_MODELS.values():
+    (target / f"{cls.__name__}.json").write_text(
+        json.dumps(cls.model_json_schema(), indent=2) + "\n"
+    )
 
 # Atomic source/capture pairs have their own version, without changing v1 transcript bytes.
 for name in (

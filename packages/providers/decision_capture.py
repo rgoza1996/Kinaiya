@@ -22,6 +22,9 @@ from packages.providers.text import ProviderRefusal
 
 _capture = ContextVar("decisions_inspection_capture", default=None)
 
+# How long a model request may wait for proof that its source is still current.
+CURRENT_CHECK_S = 0.5
+
 
 class CaptureNativeUnavailable(Exception):
     """Native admission could not be checked; preserve the durable backlog."""
@@ -247,7 +250,7 @@ async def capture_request(provider, body, request_format):
     if capture is not None:
         await capture.start(provider, body, request_format)
         try:
-            async with asyncio.timeout(0.5):
+            async with asyncio.timeout(CURRENT_CHECK_S):
                 await capture.check_current(provider)
         except TimeoutError as exc:
             raise CaptureNativeUnavailable(

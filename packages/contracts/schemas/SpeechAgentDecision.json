@@ -1,0 +1,159 @@
+{
+  "additionalProperties": false,
+  "description": "Decisions' second step: Agent work for the user's own transcribed words.",
+  "properties": {
+    "contract": {
+      "const": "speech_turn.v1",
+      "title": "Contract",
+      "type": "string"
+    },
+    "decision_id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "title": "Decision Id",
+      "type": "string"
+    },
+    "utterance_id": {
+      "pattern": "^[A-Za-z0-9_-]{1,128}$",
+      "title": "Utterance Id",
+      "type": "string"
+    },
+    "source_event_id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "title": "Source Event Id",
+      "type": "string"
+    },
+    "source_sequence": {
+      "maximum": 9007199254740991,
+      "minimum": 1,
+      "title": "Source Sequence",
+      "type": "integer"
+    },
+    "source_revision": {
+      "maximum": 9007199254740991,
+      "minimum": 1,
+      "title": "Source Revision",
+      "type": "integer"
+    },
+    "directive_event_id": {
+      "maxLength": 128,
+      "minLength": 1,
+      "title": "Directive Event Id",
+      "type": "string"
+    },
+    "converse": {
+      "enum": [
+        "generated",
+        "skipped",
+        "failed",
+        "not_requested",
+        "not_observed"
+      ],
+      "title": "Converse",
+      "type": "string"
+    },
+    "converse_result_event_id": {
+      "anyOf": [
+        {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Converse Result Event Id"
+    },
+    "agent_route": {
+      "enum": [
+        "IGNORE_FOR_IMMEDIATE_ROUTING",
+        "STEER_CURRENT_TASK",
+        "INTERRUPT_CURRENT_TASK",
+        "QUEUE_UNTIL_TASK_DONE",
+        "CLARIFY_FIRST"
+      ],
+      "title": "Agent Route",
+      "type": "string"
+    },
+    "target_task_id": {
+      "anyOf": [
+        {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Target Task Id"
+    },
+    "expected_objective_revision": {
+      "anyOf": [
+        {
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Expected Objective Revision"
+    },
+    "clarifies_event_id": {
+      "anyOf": [
+        {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Clarifies Event Id"
+    },
+    "content_scope": {
+      "enum": [
+        "local_only",
+        "public_synthetic",
+        "private_cloud_authorized"
+      ],
+      "title": "Content Scope",
+      "type": "string"
+    },
+    "reason_code": {
+      "pattern": "^[a-z0-9][a-z0-9_]{0,119}$",
+      "title": "Reason Code",
+      "type": "string"
+    },
+    "classifier_ms": {
+      "minimum": 0,
+      "title": "Classifier Ms",
+      "type": "number"
+    }
+  },
+  "required": [
+    "contract",
+    "decision_id",
+    "utterance_id",
+    "source_event_id",
+    "source_sequence",
+    "source_revision",
+    "directive_event_id",
+    "converse",
+    "converse_result_event_id",
+    "agent_route",
+    "target_task_id",
+    "expected_objective_revision",
+    "clarifies_event_id",
+    "content_scope",
+    "reason_code",
+    "classifier_ms"
+  ],
+  "title": "SpeechAgentDecision",
+  "type": "object"
+}
