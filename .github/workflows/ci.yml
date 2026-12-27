@@ -253,17 +253,28 @@ jobs:
           cache-dependency-path: requirements-dev.lock
       - run: python -m pip install --require-hashes -r requirements-dev.lock
       - run: python -m pip install --no-deps -e .
-      - name: Verify unprivileged Windows test runner token
+      - name: Provision and verify disposable standard Windows CI user
         shell: pwsh
         run: |
           $unprivTemp = Join-Path $env:RUNNER_TEMP ("u-" + "${{ matrix.python }}")
-          python scripts/ci/run_unprivileged_windows.py --work-temp $unprivTemp --verify-unprivileged
+          $setupBuildDir = Join-Path $env:RUNNER_TEMP ("kinaiya-win-setup-" + "${{ matrix.python }}")
+          $credsFile = Join-Path $env:RUNNER_TEMP ("kci-creds-" + "${{ matrix.python }}" + ".json")
+          New-Item -ItemType Directory -Path $setupBuildDir -Force | Out-Null
+          python scripts/ci/run_unprivileged_windows.py `
+            --setup-ci-user $credsFile `
+            --work-temp $unprivTemp `
+            --grant-rx $env:GITHUB_WORKSPACE `
+            --grant-full $env:pythonLocation `
+            --grant-rw $setupBuildDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/ci/run_unprivileged_windows.py --ci-user-file $credsFile --work-temp $unprivTemp --verify-unprivileged
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify Win32 AppContainer/LPAC sandbox preflight
         shell: pwsh
         run: |
           $unprivTemp = Join-Path $env:RUNNER_TEMP ("u-" + "${{ matrix.python }}")
-          python scripts/ci/run_unprivileged_windows.py --work-temp $unprivTemp -- python -m core.platform.win32_sandbox --preflight-probe
+          $credsFile = Join-Path $env:RUNNER_TEMP ("kci-creds-" + "${{ matrix.python }}" + ".json")
+          python scripts/ci/run_unprivileged_windows.py --ci-user-file $credsFile --work-temp $unprivTemp -- python -m core.platform.win32_sandbox --preflight-probe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - run: python -m ruff check .
       - run: python -m ruff format --check .
@@ -272,11 +283,12 @@ jobs:
         run: |
           $setupBuildDir = Join-Path $env:RUNNER_TEMP ("kinaiya-win-setup-" + "${{ matrix.python }}")
           $unprivTemp = Join-Path $env:RUNNER_TEMP ("u-" + "${{ matrix.python }}")
+          $credsFile = Join-Path $env:RUNNER_TEMP ("kci-creds-" + "${{ matrix.python }}" + ".json")
           cmake -S native/windows -B $setupBuildDir -DCMAKE_BUILD_TYPE=Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build $setupBuildDir --config Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/ci/run_unprivileged_windows.py --work-temp $unprivTemp -- ctest --test-dir $setupBuildDir -C Release --output-on-failure
+          python scripts/ci/run_unprivileged_windows.py --ci-user-file $credsFile --work-temp $unprivTemp -- ctest --test-dir $setupBuildDir -C Release --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $setupExe = @(
             (Join-Path $setupBuildDir "Release\kinaiya-setup.exe"),
@@ -290,9 +302,10 @@ jobs:
         shell: pwsh
         run: |
           $unprivTemp = Join-Path $env:RUNNER_TEMP ("u-" + "${{ matrix.python }}")
+          $credsFile = Join-Path $env:RUNNER_TEMP ("kci-creds-" + "${{ matrix.python }}" + ".json")
           $basetemp = Join-Path $unprivTemp "pt"
           $cachedir = Join-Path $unprivTemp "pc"
-          python scripts/ci/run_unprivileged_windows.py --work-temp $unprivTemp -- `
+          python scripts/ci/run_unprivileged_windows.py --ci-user-file $credsFile --work-temp $unprivTemp -- `
             python -m pytest --basetemp $basetemp -o "cache_dir=$cachedir" -m "not live and not sandbox" -q `
             tests/contract `
             tests/unit/test_platform_console.py `
@@ -333,9 +346,10 @@ jobs:
         shell: pwsh
         run: |
           $unprivTemp = Join-Path $env:RUNNER_TEMP ("u-" + "${{ matrix.python }}")
+          $credsFile = Join-Path $env:RUNNER_TEMP ("kci-creds-" + "${{ matrix.python }}" + ".json")
           $root = Join-Path $unprivTemp "q"
           $evidence = Join-Path $unprivTemp "ev.json"
-          python scripts/ci/run_unprivileged_windows.py --work-temp $unprivTemp -- `
+          python scripts/ci/run_unprivileged_windows.py --ci-user-file $credsFile --work-temp $unprivTemp -- `
             python -m scripts.qualify_windows_install --root $root --evidence $evidence --setup-exe $env:KINAIYA_SETUP_EXE --require-native-setup
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify contract schemas unchanged
@@ -345,6 +359,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git diff --exit-code packages/contracts/schemas
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Clean up disposable Windows CI user
+        if: always()
+        shell: pwsh
+        run: |
+          $credsFile = Join-Path $env:RUNNER_TEMP ("kci-creds-" + "${{ matrix.python }}" + ".json")
+          python scripts/ci/run_unprivileged_windows.py --cleanup-ci-user $credsFile
 
   windows-flutter:
     if: github.event_name != 'workflow_dispatch' || inputs.suite == 'windows' || inputs.suite == 'flutter' || (inputs.suite == 'full' && inputs.python == 'all' && inputs.architecture == 'both')
