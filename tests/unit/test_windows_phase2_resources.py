@@ -674,3 +674,65 @@ async def test_gguf_native_lease_win32_handle_and_socket_validation(tmp_path: Pa
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_final_path_for_handle_nt_fallback_and_reparse_rejection(tmp_path: Path):
+    import msvcrt
+    from ctypes import wintypes
+
+    from packages.providers import whistle_ipc
+
+    target = tmp_path / "payload.bin"
+    target.write_bytes(b"kinaiya-nt-fallback")
+    fd = os.open(target, os.O_RDONLY)
+    try:
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+        drive = os.path.splitdrive(os.path.abspath(str(target)))[0] or None
+        resolved = whistle_ipc._final_path_for_handle(handle, expected_drive=drive, allow_dos=False)
+        assert os.path.normcase(str(resolved)) == os.path.normcase(str(target.resolve()))
+    finally:
+        os.close(fd)
+
+    # Junction ancestor must be rejected fail-closed.
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    junc_dir = tmp_path / "junc_dir"
+    subprocess.run(
+        ["cmd.exe", "/d", "/c", "mklink", "/J", str(junc_dir), str(real_dir)],
+        capture_output=True,
+        check=True,
+        timeout=10,
+    )
+    try:
+        junc_file = junc_dir / "nested.bin"
+        (real_dir / "nested.bin").write_bytes(b"x")
+        jfd = os.open(junc_file, os.O_RDONLY)
+        try:
+            jhandle = wintypes.HANDLE(msvcrt.get_osfhandle(jfd))
+            jdrive = os.path.splitdrive(os.path.abspath(str(junc_file)))[0] or None
+            resolved_j = whistle_ipc._final_path_for_handle(
+                jhandle, expected_drive=jdrive, allow_dos=False
+            )
+            assert os.path.normcase(str(resolved_j)) == os.path.normcase(
+                str((real_dir / "nested.bin").resolve())
+            )
+        finally:
+            os.close(jfd)
+        with pytest.raises(ValueError, match="reparse"):
+            j_open = whistle_ipc._k32.CreateFileW(
+                str(junc_dir),
+                0x80 | 0x00100000,
+                7,
+                None,
+                3,
+                0x02000000 | 0x00200000,
+                None,
+            )
+            assert j_open != whistle_ipc._INVALID_HANDLE
+            try:
+                whistle_ipc._final_path_for_handle(wintypes.HANDLE(j_open), allow_dos=False)
+            finally:
+                whistle_ipc._k32.CloseHandle(wintypes.HANDLE(j_open))
+    finally:
+        if junc_dir.exists():
+            os.rmdir(junc_dir)

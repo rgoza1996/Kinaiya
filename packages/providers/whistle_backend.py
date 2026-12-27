@@ -44,40 +44,10 @@ def transcript(raw):
     return result["text"]
 
 
-def _win32_final_path_for_fd(fd: int):
-    import msvcrt
-    from ctypes import wintypes
-    from pathlib import Path
+def _win32_final_path_for_fd(fd: int, *, expected_drive: str | None = None):
+    from packages.providers.whistle_ipc import final_path_for_fd
 
-    from core.platform.fs import is_reparse_point
-
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.GetFinalPathNameByHandleW.argtypes = [
-        wintypes.HANDLE,
-        wintypes.LPWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-    ]
-    k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
-    handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
-    size = 1024
-    while True:
-        buf = ctypes.create_unicode_buffer(size)
-        needed = int(k32.GetFinalPathNameByHandleW(handle, buf, size, 0))
-        if needed == 0:
-            raise ctypes.WinError(ctypes.get_last_error())
-        if needed < size:
-            raw = buf.value
-            break
-        size = needed + 1
-    if raw.startswith("\\\\?\\UNC\\"):
-        raw = "\\\\" + raw[8:]
-    elif raw.startswith("\\\\?\\"):
-        raw = raw[4:]
-    library_path = Path(raw)
-    if is_reparse_point(library_path):
-        raise ValueError("Whistle sealed library must not be a reparse point")
-    return library_path
+    return final_path_for_fd(fd, expected_drive=expected_drive)
 
 
 class WhistleEngine:
@@ -100,7 +70,10 @@ class WhistleEngine:
             sealed_asset(library, MANIFEST["library"], workspace, **asset_kw) as library_fd,
         ):
             if sys.platform == "win32":
-                library_path = _win32_final_path_for_fd(library_fd)
+                expected_drive = os.path.splitdrive(os.path.abspath(str(stage_root or library)))[0]
+                library_path = _win32_final_path_for_fd(
+                    library_fd, expected_drive=expected_drive or None
+                )
                 lib = ctypes.WinDLL(str(library_path))
             else:
                 # File-size limits cover memfd writes too. Prepare the exact sealed

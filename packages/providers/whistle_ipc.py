@@ -181,6 +181,129 @@ def verify_sandbox_acl(
             _k32.CloseHandle(owned_handle)
 
 
+def _query_final_name(handle, flags: int) -> str | None:
+    buf_len = 512
+    while True:
+        buf = ctypes.create_unicode_buffer(buf_len)
+        res = int(_k32.GetFinalPathNameByHandleW(handle, buf, buf_len, flags))
+        if res == 0:
+            err = ctypes.get_last_error()
+            if flags == 0 and err == 5:  # ERROR_ACCESS_DENIED (MountPointManager in AppContainer)
+                return None
+            raise ctypes.WinError(err)
+        if res < buf_len:
+            return buf.value
+        buf_len = res + 1
+
+
+def _final_path_for_handle(
+    handle,
+    *,
+    expected_drive: str | None = None,
+    allow_dos: bool = True,
+) -> Path:
+    """Resolve canonical local DOS path from an open Win32 handle inside or outside AppContainer."""
+    from core.platform.fs import has_reparse_point_ancestor, is_reparse_point
+
+    resolved: str | None = None
+    if allow_dos:
+        raw = _query_final_name(handle, 0)  # VOLUME_NAME_DOS
+        if raw is not None:
+            if raw.startswith("\\\\?\\UNC\\"):
+                raise ValueError("UNC paths are not allowed in sandbox resolution")
+            if raw.startswith("\\\\?\\"):
+                raw = raw[4:]
+            resolved = raw
+
+    if resolved is None:
+        nt_path = _query_final_name(handle, 2)  # VOLUME_NAME_NT
+        if nt_path:
+            nt_low = nt_path.lower()
+            mask = int(_k32.GetLogicalDrives())
+            best_len = 0
+            best_path: str | None = None
+            for i in range(26):
+                if not (mask & (1 << i)):
+                    continue
+                drive = f"{chr(65 + i)}:"
+                dbuf = ctypes.create_unicode_buffer(1024)
+                if _k32.QueryDosDeviceW(drive, dbuf, 1024):
+                    dev = dbuf.value
+                    prefix = f"{dev}\\".lower()
+                    if dev and nt_low.startswith(prefix) and len(dev) > best_len:
+                        best_len = len(dev)
+                        best_path = f"{drive}{nt_path[len(dev) :]}"
+            resolved = best_path
+
+        if resolved is None and expected_drive:
+            rel = _query_final_name(handle, 4)  # VOLUME_NAME_NONE
+            if rel and rel.startswith("\\"):
+                resolved = f"{expected_drive}{rel}"
+
+    if not resolved:
+        raise PermissionError(5, "Unable to resolve final path for handle")
+
+    result = Path(resolved)
+    if is_reparse_point(result) or has_reparse_point_ancestor(result):
+        raise ValueError(f"Sandbox path must not traverse reparse points: {result}")
+    return result
+
+
+def final_path_for_fd(fd: int, *, expected_drive: str | None = None) -> Path:
+    """Resolve canonical local path for an open Windows CRT file descriptor."""
+    import msvcrt
+
+    handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+    return _final_path_for_handle(handle, expected_drive=expected_drive)
+
+
+def resolve_sandbox_path(path: Path | str, *, strict: bool = True) -> Path:
+    """Resolve path safely inside Windows AppContainer where VOLUME_NAME_DOS may return WinError 5."""
+    p = Path(path)
+    if not IS_WINDOWS:
+        return p.resolve(strict=strict)
+    try:
+        return p.resolve(strict=strict)
+    except PermissionError as exc:
+        if getattr(exc, "winerror", None) != 5 or current_appcontainer_sid() is None:
+            raise
+    from core.platform.fs import (
+        _FILE_ATTRIBUTE_REPARSE_POINT,
+        _FILE_OPEN_REPARSE_POINT,
+        _FILE_READ_ATTRIBUTES,
+        _FILE_SHARE_ALL,
+        _SYNCHRONIZE,
+        _handle_tag_info,
+        has_reparse_point_ancestor,
+        is_reparse_point,
+    )
+
+    abs_p = Path(os.path.abspath(p))
+    if is_reparse_point(abs_p) or has_reparse_point_ancestor(abs_p):
+        raise ValueError(f"Sandbox path must not traverse reparse points: {abs_p}")
+    if not strict:
+        return abs_p
+    handle = _k32.CreateFileW(
+        str(abs_p),
+        _FILE_READ_ATTRIBUTES | _SYNCHRONIZE,
+        _FILE_SHARE_ALL,
+        None,
+        _OPEN_EXISTING,
+        0x02000000 | _FILE_OPEN_REPARSE_POINT,  # FILE_FLAG_BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+        None,
+    )
+    if handle == _INVALID_HANDLE or handle is None:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        tag = _handle_tag_info(wintypes.HANDLE(handle))
+        if tag.FileAttributes & _FILE_ATTRIBUTE_REPARSE_POINT:
+            raise ValueError(f"Sandbox path must not be a reparse point: {abs_p}")
+        drive = os.path.splitdrive(str(abs_p))[0] or None
+        return _final_path_for_handle(wintypes.HANDLE(handle), expected_drive=drive)
+    finally:
+        _k32.CloseHandle(wintypes.HANDLE(handle))
+
+
 def open_sandbox_nofollow(path: Path | str, flags: int, *, share_for_replace: bool = True) -> int:
     """No-follow file open that also works inside Windows AppContainer without reading C:\\."""
     from core.platform.fs import open_nofollow
@@ -377,6 +500,17 @@ if IS_WINDOWS:
     _k32.GetNamedPipeClientProcessId.restype = wintypes.BOOL
     _k32.GetNamedPipeServerProcessId.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.ULONG)]
     _k32.GetNamedPipeServerProcessId.restype = wintypes.BOOL
+    _k32.GetFinalPathNameByHandleW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+    ]
+    _k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    _k32.GetLogicalDrives.argtypes = []
+    _k32.GetLogicalDrives.restype = wintypes.DWORD
+    _k32.QueryDosDeviceW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    _k32.QueryDosDeviceW.restype = wintypes.DWORD
     _k32.GetAppContainerNamedObjectPath.argtypes = [
         wintypes.HANDLE,
         ctypes.c_void_p,

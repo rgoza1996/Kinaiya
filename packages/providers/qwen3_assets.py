@@ -29,14 +29,24 @@ _SNAPSHOT_RE = re.compile(r"model-([1-9][0-9]{0,9})\Z")
 
 
 def outside_workspace(path, workspace):
-    path, workspace = Path(path), Path(workspace).resolve()
-    if not path.is_absolute() or any(c in str(path) for c in "\0\r\n"):
-        raise ValueError("Qwen3 inputs require absolute owner paths")
-    for location in (path, path.resolve(strict=True)):
+    path = Path(path)
+    if sys.platform == "win32":
+        from packages.providers.whistle_ipc import resolve_sandbox_path
+
+        ws_resolved = resolve_sandbox_path(workspace, strict=False)
+        if not path.is_absolute() or any(c in str(path) for c in "\0\r\n"):
+            raise ValueError("Qwen3 inputs require absolute owner paths")
+        locations = (path, resolve_sandbox_path(path, strict=True))
+    else:
+        ws_resolved = Path(workspace).resolve()
+        if not path.is_absolute() or any(c in str(path) for c in "\0\r\n"):
+            raise ValueError("Qwen3 inputs require absolute owner paths")
+        locations = (path, path.resolve(strict=True))
+    for location in locations:
         if (
-            location == workspace
-            or location.is_relative_to(workspace)
-            or workspace.is_relative_to(location)
+            location == ws_resolved
+            or location.is_relative_to(ws_resolved)
+            or ws_resolved.is_relative_to(location)
         ):
             raise ValueError("Qwen3 inputs must be outside the Agent workspace")
     return path
@@ -149,7 +159,12 @@ def sealed_model(model_dir, workspace, snapshot_dir):
     """
     from packages.providers.qwen3_ipc import snapshot_path as _snapshot_path
 
-    workspace_resolved = Path(workspace).resolve()
+    if sys.platform == "win32":
+        from packages.providers.whistle_ipc import resolve_sandbox_path
+
+        workspace_resolved = resolve_sandbox_path(workspace, strict=False)
+    else:
+        workspace_resolved = Path(workspace).resolve()
     model_dir = outside_workspace(Path(model_dir), workspace_resolved)
     snapshot_dir = Path(snapshot_dir)
     if not snapshot_dir.is_absolute() or any(c in str(snapshot_dir) for c in "\0\r\n"):
