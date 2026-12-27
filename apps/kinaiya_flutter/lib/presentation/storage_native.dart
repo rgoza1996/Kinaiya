@@ -102,6 +102,12 @@ class NativePresentationStorage implements PresentationStorage {
   }
 
   Future<void> _validate(String value) async {
+    if (value.length <= 65536) {
+      if (!_validSnapshot(value)) {
+        throw _failure('presentation_invalid');
+      }
+      return;
+    }
     if (!await compute(_validSnapshot, value)) {
       throw _failure('presentation_invalid');
     }

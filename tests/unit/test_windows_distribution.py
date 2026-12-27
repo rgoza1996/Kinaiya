@@ -19,7 +19,11 @@ from services.distribution.installation import (
     PROTECTED_INSTALL_ROOTS,
     InstallError,
     Layout,
+    _launch_wrapper_text,
     active_generation_dir,
+    atomic_json,
+    ensure_owner_dir,
+    inventory,
     launcher_text,
     source_artifact,
     validate_install_root,
@@ -217,3 +221,180 @@ def test_releases_and_build_release_support_windows_and_install_ps1(tmp_path: Pa
     bad_manifest["artifacts"][1]["platform"] = "solaris"
     with pytest.raises(ReleaseError):
         validate_manifest(bad_manifest)
+
+
+def _stage_self_uninstall_fixture(tmp_path: Path) -> tuple[Layout, Path, Path]:
+    home = tmp_path / "home"
+    layout = Layout.for_home(home)
+    for d in (
+        layout.install,
+        layout.data,
+        layout.config.parent,
+        layout.cache,
+        layout.bin,
+        layout.workspace,
+    ):
+        ensure_owner_dir(d, inherit_children=IS_WINDOWS)
+    layout.config.write_text('{"keep": true}\n', encoding="utf-8")
+    (layout.data / "keep.txt").write_text("preserve", encoding="utf-8")
+
+    active_id = "abcdef0123456789abcdef0123456789"
+    inactive_id = "11111111111111111111111111111111"
+    active_gen = layout.install / "generations" / active_id
+    inactive_gen = layout.install / "generations" / inactive_id
+    src_dir = active_gen / "source"
+    (src_dir / "services").mkdir(parents=True)
+    inactive_gen.mkdir(parents=True)
+    (inactive_gen / "stale.txt").write_text("old", encoding="utf-8")
+
+    repo_root = Path(__file__).resolve().parents[2]
+    (src_dir / "services" / "__init__.py").write_text("", encoding="utf-8")
+    (src_dir / "services" / "launcher.py").write_text(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "sys.modules.pop('services', None)\n"
+        f"sys.path.insert(0, {str(repo_root)!r})\n"
+        "from services.distribution.installation import InstallError, Layout, uninstall\n"
+        "layout = Layout(\n"
+        "    install=Path(os.environ['KINAIYA_INSTALL_ROOT']),\n"
+        "    data=Path(os.environ['KINAIYA_DATA']),\n"
+        "    config=Path(os.environ['KINAIYA_CONFIG']),\n"
+        "    workspace=Path(os.environ['KINAIYA_WORKSPACE']),\n"
+        f"    cache=Path({str(layout.cache)!r}),\n"
+        f"    bin=Path({str(layout.bin)!r}),\n"
+        ")\n"
+        "try:\n"
+        "    res = uninstall(layout, busy=lambda: False)\n"
+        "    print(json.dumps(res))\n"
+        "except InstallError as exc:\n"
+        "    print(f'InstallError: {exc}', file=sys.stderr)\n"
+        "    sys.exit(2)\n",
+        encoding="utf-8",
+    )
+
+    subprocess.run(
+        [sys.executable, "-m", "venv", "--without-pip", str(active_gen / "runtime")],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+
+    launch_path = active_gen / "launch.cmd"
+    launch_bytes = _launch_wrapper_text(layout, active_gen, src_dir).encode("utf-8")
+    launch_path.write_bytes(launch_bytes)
+
+    release = {
+        "schema_version": 1,
+        "channel": "stable",
+        "version": "0.1.0",
+        "build_number": 1,
+        "source_sha": "a" * 40,
+        "protocol_min": 1,
+        "protocol_max": 1,
+        "state_schema": 1,
+        "min_updater": 1,
+        "artifacts": [
+            {
+                "name": "kinaiya-v0.1.0-source.tar.gz",
+                "platform": "linux",
+                "architecture": "any",
+                "url": "https://github.com/rgoza1996/Kinaiya/releases/download/v0.1.0/kinaiya-v0.1.0-source.tar.gz",
+                "sha256": "c" * 64,
+                "size": 123,
+            },
+            {
+                "name": "kinaiya-v0.1.0-windows-x86_64-source.tar.gz",
+                "platform": "windows",
+                "architecture": "x86_64",
+                "url": "https://github.com/rgoza1996/Kinaiya/releases/download/v0.1.0/kinaiya-v0.1.0-windows-x86_64-source.tar.gz",
+                "sha256": "b" * 64,
+                "size": 123,
+            },
+        ],
+    }
+    atomic_json(
+        layout.install / "layout.json",
+        {
+            "install": str(layout.install),
+            "data": str(layout.data),
+            "config": str(layout.config),
+            "workspace": str(layout.workspace),
+            "cache": str(layout.cache),
+            "bin": str(layout.bin),
+        },
+    )
+    atomic_json(
+        active_gen / "receipt.json",
+        {
+            "release": release,
+            "source": "source",
+            "inventory": inventory(src_dir),
+            "launch_sha256": hashlib.sha256(launch_bytes).hexdigest(),
+        },
+    )
+    atomic_json(
+        layout.install / "current.json",
+        {"generation": active_id, "schema_version": 1},
+    )
+    cmd_path = layout.bin / "kinaiya.cmd"
+    cmd_path.write_bytes(launcher_text(layout).encode("utf-8"))
+    return layout, active_gen, inactive_gen
+
+
+def test_kinaiya_cmd_self_uninstall_removes_generations_and_wrapper(tmp_path: Path) -> None:
+    layout, _active_gen, _inactive_gen = _stage_self_uninstall_fixture(tmp_path)
+    cmd_path = layout.bin / "kinaiya.cmd"
+    res = subprocess.run(
+        [str(cmd_path), "uninstall", "--yes"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res.returncode == 0, f"stdout={res.stdout!r}\nstderr={res.stderr!r}"
+    assert res.stderr == ""
+    parsed = json.loads(res.stdout.strip().splitlines()[-1])
+    assert parsed["action"] == "uninstalled"
+    assert not cmd_path.exists()
+    assert not (layout.install / "current.json").exists()
+    assert not (layout.install / "generations").exists()
+    assert not (layout.install / ".uninstall-finalize.json").exists()
+    assert layout.config.is_file()
+    assert layout.data.is_dir()
+    assert (layout.data / "keep.txt").read_text(encoding="utf-8") == "preserve"
+
+
+def test_windows_uninstall_refuses_direct_generation_python_without_launcher(
+    tmp_path: Path,
+) -> None:
+    layout, active_gen, inactive_gen = _stage_self_uninstall_fixture(tmp_path)
+    gen_py = active_gen / "runtime" / "Scripts" / "python.exe"
+    repo_root = Path(__file__).resolve().parents[2]
+    env = os.environ.copy()
+    env.pop("KINAIYA_CMD", None)
+    env.pop("KINAIYA_GEN", None)
+    env["PYTHONPATH"] = str(repo_root)
+    script = (
+        "from pathlib import Path\n"
+        "from services.distribution.installation import InstallError, Layout, uninstall\n"
+        f"layout = Layout(install=Path({str(layout.install)!r}), data=Path({str(layout.data)!r}), "
+        f"config=Path({str(layout.config)!r}), workspace=Path({str(layout.workspace)!r}), "
+        f"cache=Path({str(layout.cache)!r}), bin=Path({str(layout.bin)!r}))\n"
+        "try:\n"
+        "    uninstall(layout, busy=lambda: False)\n"
+        "except InstallError:\n"
+        "    raise SystemExit(42)\n"
+        "raise SystemExit(0)\n"
+    )
+    res = subprocess.run(
+        [str(gen_py), "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res.returncode == 42, f"rc={res.returncode} stdout={res.stdout!r} stderr={res.stderr!r}"
+    assert (layout.install / "current.json").is_file()
+    assert (layout.bin / "kinaiya.cmd").is_file()
+    assert active_gen.is_dir()
+    assert inactive_gen.is_dir()
+    assert (inactive_gen / "stale.txt").is_file()

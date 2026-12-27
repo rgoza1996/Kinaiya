@@ -562,8 +562,14 @@ def ensure_owner_dir(path: Path | str, *, inherit_children: bool = False) -> Pat
             if cur.is_symlink():
                 raise SecurityBoundaryError(f"Directory path contains a symlink: {cur}")
             if not os.path.lexists(cur):
-                cur.mkdir(mode=0o700)
-                os.chmod(cur, 0o700)
+                try:
+                    cur.mkdir(mode=0o700)
+                    os.chmod(cur, 0o700)
+                except FileExistsError:
+                    if cur.is_symlink():
+                        raise SecurityBoundaryError(
+                            f"Directory path contains a symlink: {cur}"
+                        ) from None
         st = target.stat(follow_symlinks=False)
         if not stat.S_ISDIR(st.st_mode):
             raise SecurityBoundaryError(f"{target} must be a directory")

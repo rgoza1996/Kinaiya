@@ -52,6 +52,8 @@ import packages.contracts.standing_closure as standing_closure
 import packages.contracts.standing_execution as standing_execution
 import packages.contracts.standing_resource_finalization as standing_finalization_contract
 import packages.contracts.standing_resources as standing_resources
+from core.platform.fs import file_identity, open_nofollow
+from core.platform.security import harden_owner_only
 from packages.contracts.agent_control import AgentModeChange
 from packages.contracts.models import SessionRequest
 from packages.contracts.standing_admission import StandingInitialProof
@@ -482,8 +484,12 @@ def test_resources_finalization_schema_validation_scales_linearly_with_claim_cou
     db_path = tmp_path / "resource-actions.sqlite"
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-    os.chmod(db_path, 0o600)
-    stat_info = db_path.stat()
+    harden_owner_only(db_path, is_dir=False)
+    fd = open_nofollow(db_path, os.O_RDONLY, share_for_replace=True)
+    try:
+        db_identity = file_identity(fd)
+    finally:
+        os.close(fd)
 
     owner = SimpleNamespace(
         controller_id=INSTANCE,
@@ -496,7 +502,7 @@ def test_resources_finalization_schema_validation_scales_linearly_with_claim_cou
     handoff.db = conn
     handoff.backend = BACKEND
     handoff.ready = True
-    handoff.file_identity = (stat_info.st_dev, stat_info.st_ino)
+    handoff.file_identity = db_identity
     owner.standing_handoff = handoff
     barrier = StandingBarrier(owner)
     barrier.gate = handoff

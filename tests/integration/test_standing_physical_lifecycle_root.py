@@ -7,12 +7,21 @@ only the separately frozen initial-root defect, before consulting its repair.
 """
 
 import asyncio
-import fcntl
 import json
 import os
+import sys
 import threading
 
 import pytest
+
+if sys.platform == "win32":
+    pytest.skip(
+        "Linux-only standing physical lifecycle root (fcntl/memfd) tests",
+        allow_module_level=True,
+    )
+
+import fcntl
+
 from test_resource_handoff import action
 from test_standing_physical_finalization import (
     REPORT,

@@ -276,7 +276,43 @@ jobs:
           }
           "KINAIYA_SETUP_EXE=$setupExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Run Windows unit, adversarial NTFS, sandbox escape, and lifecycle suite
-        run: python -m pytest -m "not live and not sandbox" -q
+        shell: pwsh
+        run: |
+          python -m pytest -m "not live and not sandbox" -q `
+            tests/contract `
+            tests/unit/test_platform_console.py `
+            tests/unit/test_platform_fs_adversarial.py `
+            tests/unit/test_platform_locking.py `
+            tests/unit/test_platform_process.py `
+            tests/unit/test_platform_security.py `
+            tests/unit/test_platform_storage.py `
+            tests/unit/test_win32_sandbox.py `
+            tests/unit/test_windows_challenger_phase1.py `
+            tests/unit/test_windows_challenger_phase2.py `
+            tests/unit/test_windows_distribution.py `
+            tests/unit/test_windows_phase2_resources.py `
+            tests/unit/test_distribution_build.py `
+            tests/unit/test_distribution_gate.py `
+            tests/unit/test_distribution_gzip.py `
+            tests/unit/test_distribution_nightly_skip.py `
+            tests/unit/test_distribution_releases.py `
+            tests/unit/test_distribution_schedule.py `
+            tests/unit/test_distribution_workflow.py `
+            tests/unit/test_standing_work_time.py `
+            tests/unit/test_standing_work_contract.py `
+            tests/unit/test_standing_work_owner_contract.py `
+            tests/unit/test_standing_validation_work.py `
+            tests/unit/test_wizard_masked_api_key.py `
+            tests/unit/test_openrouter_budget.py `
+            tests/unit/test_converse_intent.py `
+            tests/unit/test_agent_policy.py `
+            tests/unit/test_harness_sandbox.py `
+            tests/integration/test_windows_agent_shell.py `
+            tests/integration/test_windows_credential_acls.py `
+            tests/integration/test_windows_lifecycle.py `
+            tests/integration/test_windows_native_setup.py `
+            tests/integration/test_windows_phase2_media.py `
+            tests/integration/test_windows_sandbox_escape.py
       - name: Run Windows installer lifecycle qualification
         shell: pwsh
         run: |

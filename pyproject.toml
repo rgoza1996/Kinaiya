@@ -14,6 +14,7 @@ dependencies = [
   "httpcore>=1,<2",
   "pydantic>=2.10,<3",
   "python-multipart>=0.0.20,<1",
+  "tzdata>=2024.1; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]

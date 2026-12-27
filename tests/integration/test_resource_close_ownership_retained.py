@@ -11,6 +11,12 @@ from pathlib import Path
 
 import pytest
 
+if sys.platform == "win32":
+    pytest.skip(
+        "Linux-only pidfd and /proc worker ownership tests",
+        allow_module_level=True,
+    )
+
 from packages.resources import WorkerManager, WorkerSpec
 
 REAL_SEND = signal.pidfd_send_signal

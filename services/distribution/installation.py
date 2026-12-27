@@ -39,6 +39,7 @@ from core.platform.security import (
 IS_WINDOWS = sys.platform == "win32"
 WINDOWS_BUILD_MIN = 22000
 CURRENT_POINTER_FILENAME = "current.json"
+UNINSTALL_FINALIZE_FILENAME = ".uninstall-finalize.json"
 MIN_BUBBLEWRAP_VERSION = (0, 6, 1)
 MIN_LIBSECCOMP_VERSION = (2, 5)
 DEFAULT_DPKG_STATUS_PATH = Path("/var/lib/dpkg/status")
@@ -2855,10 +2856,40 @@ def launcher_text(layout):
             " except Exception:return None\n"
             "ex=_raw_args()\n"
             "if ex is None:ex=sys.argv[1:]\n"
+            "os.chdir(os.environ['KINAIYA_SRC'])\n"
             "sys.argv=['services.launcher','--data-dir',os.environ['KINAIYA_DATA'],'--config',os.environ['KINAIYA_CONFIG'],'--workspace',os.environ['KINAIYA_WORKSPACE'],*ex]\n"
             "runpy.run_module('services.launcher',run_name='__main__',alter_sys=True)\n"
         )
         py_b64 = base64.b64encode(py_shim.encode("ascii")).decode("ascii")
+        ps_finalize = (
+            "$ErrorActionPreference='Stop';"
+            "$ProgressPreference='SilentlyContinue';"
+            "$r=$env:KINAIYA_INSTALL_ROOT;"
+            "$c=Join-Path $r 'current.json';"
+            "if(Test-Path -LiteralPath $c){exit 2};"
+            "$m=Join-Path $r '.uninstall-finalize.json';"
+            "$mi=Get-Item -LiteralPath $m -Force;"
+            "if(($mi.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){exit 2};"
+            "$f=Get-Content -Raw -LiteralPath $mi.FullName | ConvertFrom-Json;"
+            "if($f.schema_version -ne 1 -or $f.generation -notmatch '^[0-9a-f]{32}$'){exit 2};"
+            "$exp=[IO.Path]::GetFullPath((Join-Path (Join-Path $r 'generations') $f.generation)).TrimEnd('\\');"
+            "$cur=[IO.Path]::GetFullPath($env:KINAIYA_GEN).TrimEnd('\\');"
+            "if($exp -ne $cur){exit 2};"
+            "$g=Join-Path $r 'generations';"
+            "if(Test-Path -LiteralPath $g){"
+            "$gi=Get-Item -LiteralPath $g -Force;"
+            "if(($gi.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){exit 3};"
+            "$ok=$false;"
+            "for($i=0;$i -lt 20;$i++){"
+            "try{[IO.Directory]::Delete($g,$true);$ok=$true;break}"
+            "catch{Start-Sleep -Milliseconds 100}"
+            "};"
+            "if(-not $ok){exit 4}"
+            "};"
+            "Remove-Item -LiteralPath $mi.FullName -Force;"
+            "exit 0"
+        )
+        ps_finalize_b64 = base64.b64encode(ps_finalize.encode("utf-16-le")).decode("ascii")
         return (
             "@echo off\r\n"
             "setlocal\r\n"
@@ -2876,10 +2907,19 @@ def launcher_text(layout):
             "if not defined KINAIYA_GEN exit /b 1\r\n"
             "if not defined KINAIYA_SRC exit /b 1\r\n"
             'set "PYTHONPATH=%KINAIYA_SRC%"\r\n'
-            'cd /d "%KINAIYA_SRC%" || exit /b 1\r\n'
             '"%KINAIYA_GEN%\\runtime\\Scripts\\python.exe" -X utf8 '
             f"-c \"import base64;exec(base64.b64decode('{py_b64}'))\" %*\r\n"
-            "exit /b %ERRORLEVEL%\r\n"
+            'set "KINAIYA_RC=%ERRORLEVEL%"\r\n'
+            'if "%KINAIYA_RC%"=="0" if not exist "%KINAIYA_INSTALL_ROOT%\\current.json" '
+            'if exist "%KINAIYA_INSTALL_ROOT%\\.uninstall-finalize.json" '
+            "goto :_kinaiya_finalize\r\n"
+            "exit /b %KINAIYA_RC%\r\n"
+            ":_kinaiya_finalize\r\n"
+            'cd /d "%KINAIYA_INSTALL_ROOT%" 2>nul\r\n'
+            '"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" '
+            f"-NoProfile -NonInteractive -EncodedCommand {ps_finalize_b64}\r\n"
+            "if errorlevel 1 exit /b 1\r\n"
+            '(goto) 2>nul & del /f /q "%~f0" & exit /b 0\r\n'
         )
     return "#!/bin/sh\nexec " + shlex.quote(str(layout.install / "current/launch")) + ' "$@"\n'
 
@@ -3082,6 +3122,7 @@ def _install_release(
     desktop_launcher_exe=None,
 ):
     verify_layout(layout)
+    _clear_stale_uninstall_finalize(layout)
     artifact = source_artifact(release)
     wrapper_name = "kinaiya.cmd" if IS_WINDOWS else "kinaiya"
     wrapper = layout.bin / wrapper_name
@@ -3228,6 +3269,7 @@ def recover(layout, *, busy=ports_busy):
     verify_layout(layout)
     with operation_lock(layout.install / "runtime.lock"):
         verify_layout(layout)
+        _clear_stale_uninstall_finalize(layout)
         if _is_mutation_busy(layout, busy):
             raise InstallError("Services are busy; stop them explicitly before recovery")
         pending = layout.install / "pending.json"
@@ -3351,6 +3393,57 @@ def _cleanup_shell_integration(layout: Layout) -> None:
     marker.unlink(missing_ok=True)
 
 
+def _path_within_dir(candidate: Path | str, root: Path) -> bool:
+    try:
+        cand_norm = Path(os.path.normcase(os.path.abspath(candidate)))
+        root_norm = Path(os.path.normcase(os.path.abspath(root)))
+        return cand_norm == root_norm or cand_norm.is_relative_to(root_norm)
+    except (OSError, ValueError):
+        return False
+
+
+def _running_inside_dir(root: Path) -> bool:
+    for probe in (sys.executable, sys.prefix):
+        if probe and _path_within_dir(probe, root):
+            return True
+    try:
+        if _path_within_dir(Path.cwd(), root):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _clear_stale_uninstall_finalize(layout: Layout) -> None:
+    finalize_marker = layout.install / UNINSTALL_FINALIZE_FILENAME
+    if os.path.lexists(finalize_marker) and not is_reparse_point(finalize_marker):
+        finalize_marker.unlink(missing_ok=True)
+
+
+def _windows_uninstall_cleanup(layout: Layout, *, unlink_current_pointer: bool = True) -> None:
+    _cleanup_shell_integration(layout)
+    setup_bin = layout.install / "kinaiya-setup.exe"
+    if os.path.lexists(setup_bin) and not is_reparse_point(setup_bin):
+        try:
+            setup_bin.unlink(missing_ok=True)
+        except PermissionError:
+            if not _is_parent_setup_binary(setup_bin):
+                raise
+            parked = setup_bin.with_name(f".kinaiya-uninstall-{uuid.uuid4().hex}.tmp")
+            os.replace(setup_bin, parked)
+            try:
+                parked.unlink(missing_ok=True)
+            except OSError:
+                pass
+    desktop_bin = layout.bin / "kinaiya-desktop.exe"
+    if os.path.lexists(desktop_bin) and not is_reparse_point(desktop_bin):
+        desktop_bin.unlink(missing_ok=True)
+    _sweep_stale_exe_temps(layout.install)
+    _sweep_stale_exe_temps(layout.bin)
+    if unlink_current_pointer:
+        (layout.install / CURRENT_POINTER_FILENAME).unlink(missing_ok=True)
+
+
 def uninstall(layout, *, delete_data=False, confirmation=None, busy=ports_busy):
     verify_layout(layout)
     if delete_data and confirmation != "DELETE":
@@ -3368,34 +3461,64 @@ def uninstall(layout, *, delete_data=False, confirmation=None, busy=ports_busy):
         ):
             raise InstallError("Preserving unrelated or modified launcher")
         generations = layout.install / "generations"
+        finalize_marker = layout.install / UNINSTALL_FINALIZE_FILENAME
+        self_in_generations = (
+            IS_WINDOWS and generations.exists() and _running_inside_dir(generations)
+        )
+        if self_in_generations:
+            invoked_cmd = os.environ.get("KINAIYA_CMD", "")
+            invoked_gen = os.environ.get("KINAIYA_GEN", "")
+            active_gen = active_generation_dir(layout)
+            via_launcher = bool(
+                invoked_cmd
+                and invoked_gen
+                and active_gen is not None
+                and _same_path(invoked_cmd, wrapper)
+                and _same_path(invoked_gen, active_gen)
+            )
+            if not via_launcher:
+                raise InstallError(
+                    "Cannot uninstall from inside the active generation runtime directly; "
+                    "run kinaiya.cmd uninstall or kinaiya-setup.exe --uninstall"
+                )
+            os.chdir(layout.install)
+            for entry in list(generations.iterdir()):
+                if _same_path(entry, active_gen):
+                    continue
+                if is_reparse_point(entry):
+                    raise InstallError(f"Refusing to remove reparse point in generations: {entry}")
+                if entry.is_dir():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink(missing_ok=True)
+            _windows_uninstall_cleanup(layout)
+            if delete_data:
+                for directory in (layout.data, layout.cache):
+                    if directory.exists():
+                        shutil.rmtree(directory)
+                layout.config.unlink(missing_ok=True)
+                (layout.config.parent / "install-root.json").unlink(missing_ok=True)
+            result = {
+                "action": "uninstalled",
+                "data_deleted": delete_data,
+                "workspace_deleted": False,
+            }
+            atomic_json(layout.install / "recovery.json", result)
+            atomic_json(
+                finalize_marker,
+                {"schema_version": 1, "generation": active_gen.name},
+            )
+            return result
         if generations.exists():
             shutil.rmtree(generations)
         if IS_WINDOWS:
-            _cleanup_shell_integration(layout)
-            setup_bin = layout.install / "kinaiya-setup.exe"
-            if os.path.lexists(setup_bin) and not is_reparse_point(setup_bin):
-                try:
-                    setup_bin.unlink(missing_ok=True)
-                except PermissionError:
-                    if not _is_parent_setup_binary(setup_bin):
-                        raise
-                    parked = setup_bin.with_name(f".kinaiya-uninstall-{uuid.uuid4().hex}.tmp")
-                    os.replace(setup_bin, parked)
-                    try:
-                        parked.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-            desktop_bin = layout.bin / "kinaiya-desktop.exe"
-            if os.path.lexists(desktop_bin) and not is_reparse_point(desktop_bin):
-                desktop_bin.unlink(missing_ok=True)
-            _sweep_stale_exe_temps(layout.install)
-            _sweep_stale_exe_temps(layout.bin)
-            (layout.install / CURRENT_POINTER_FILENAME).unlink(missing_ok=True)
+            _windows_uninstall_cleanup(layout)
         else:
             current = layout.install / "current"
             if os.path.lexists(current):
                 remove_link(current)
         wrapper.unlink(missing_ok=True)
+        _clear_stale_uninstall_finalize(layout)
         if delete_data:
             for directory in (layout.data, layout.cache):
                 if directory.exists():
