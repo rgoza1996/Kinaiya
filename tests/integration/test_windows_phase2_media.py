@@ -671,7 +671,11 @@ async def test_appcontainer_worker_staging_verify_sandbox_acl_and_pipe_cancelioe
     manager = WorkerManager([spec], readiness=probe_done)
     try:
         started = await manager.start("ac_staging_probe")
-        assert started["ok"] is True, started
+        if not started["ok"]:
+            managed = manager._workers["ac_staging_probe"]
+            out_tail = bytes(managed.stdout_tail).decode("utf-8", "replace")
+            err_tail = bytes(managed.stderr_tail).decode("utf-8", "replace")
+            raise AssertionError(f"{started}\nstdout={out_tail!r}\nstderr={err_tail!r}")
         payload = json.loads(report_path.read_text(encoding="utf-8"))
         assert payload["ok"] is True
         assert "needle_load" in payload["err"]

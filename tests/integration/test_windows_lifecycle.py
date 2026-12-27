@@ -282,6 +282,7 @@ def test_install_ps1_step_a_probe_and_refusals(tmp_path: Path) -> None:
         ],
         capture_output=True,
         text=True,
+        env={**os.environ, "KINAIYA_PYTHON": sys.executable},
         timeout=60,
     )
     assert res_plan.returncode == 0, f"stdout={res_plan.stdout!r} stderr={res_plan.stderr!r}"

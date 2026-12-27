@@ -108,6 +108,15 @@ function Find-QualifiedPython {
 
     $candidates = New-Object System.Collections.Generic.List[string]
 
+    foreach ($cmdName in @('python.exe', 'python3.exe', 'python3.14.exe', 'python3.13.exe', 'python3.12.exe', 'python3.11.exe')) {
+        $cmds = Get-Command $cmdName -All -ErrorAction SilentlyContinue
+        foreach ($c in $cmds) {
+            if ($c.Source) {
+                $candidates.Add($c.Source)
+            }
+        }
+    }
+
     $pyLauncher = Get-Command 'py.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -ne $pyLauncher -and $pyLauncher.Source -notlike '*\WindowsApps\*' -and -not (Test-IsReparsePointPath -Path $pyLauncher.Source)) {
         foreach ($verTag in @('-3.14', '-3.13', '-3.12', '-3.11')) {
@@ -121,15 +130,6 @@ function Find-QualifiedPython {
             } catch {
             } finally {
                 $ErrorActionPreference = $prevPref
-            }
-        }
-    }
-
-    foreach ($cmdName in @('python.exe', 'python3.exe', 'python3.14.exe', 'python3.13.exe', 'python3.12.exe', 'python3.11.exe')) {
-        $cmds = Get-Command $cmdName -All -ErrorAction SilentlyContinue
-        foreach ($c in $cmds) {
-            if ($c.Source) {
-                $candidates.Add($c.Source)
             }
         }
     }
@@ -698,8 +698,8 @@ try:
     # 1. Positive no-op probe
     cmd1 = subprocess.list2cmdline([sys.executable, "-c", "print('KINAIYA_AC_OK')"])
     rc, out = run_in_ac(ac_sid, cmd1, str(work_dir), env)
-    if rc != 0 or out != "KINAIYA_AC_OK":
-        raise RuntimeError(f"Positive AppContainer probe failed (rc={rc}, out={out!r})")
+    if rc != 0 or "KINAIYA_AC_OK" not in out.splitlines():
+        raise RuntimeError(f"Positive AppContainer probe failed (exe={sys.executable}, rc={rc}, out={out!r})")
 
     # 2. Negative owner-only canary read probe (explicit PermissionError check avoids
     # Python 3.13+ <string> traceback source lines tripping sentinel checks)
