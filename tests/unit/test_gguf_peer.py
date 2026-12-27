@@ -1,5 +1,6 @@
 """Synthetic kernel observations; no native executables or device handles are opened."""
 
+import errno
 import hashlib
 import os
 import stat
@@ -413,5 +414,139 @@ def test_executable_hash_requires_real_complete_memfd_seals(monkeypatch, omitted
             os.lseek(fd, 0, os.SEEK_SET)
             with pytest.raises(ValueError, match="digest"):
                 peer._sealed_executable(102, {**pin, "sha256": "0" * 64})
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("seal_mode", ["einval", "seal_seal"])
+def test_executable_hash_accepts_unlinked_0500_readonly_bound_executable(monkeypatch, seal_mode):
+    data = b"synthetic readonly bound executable\x00" * 5
+    fd = os.memfd_create("synthetic-ro-bind-data", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        os.write(fd, data)
+        os.lseek(fd, 0, os.SEEK_SET)
+        exe_stat = SimpleNamespace(
+            st_dev=131,
+            st_ino=12,
+            st_size=len(data),
+            st_mode=stat.S_IFREG | 0o500,
+            st_nlink=0,
+            st_uid=os.geteuid(),
+        )
+        guest_stat = SimpleNamespace(**vars(exe_stat))
+        fake_fcntl = SimpleNamespace(
+            F_GET_SEALS=fcntl.F_GET_SEALS,
+            F_SEAL_SEAL=fcntl.F_SEAL_SEAL,
+            fcntl=lambda *args: (
+                (_ for _ in ()).throw(OSError(errno.EINVAL, "Invalid argument"))
+                if seal_mode == "einval"
+                else fcntl.F_SEAL_SEAL
+            ),
+        )
+        opened = []
+
+        def fake_open(path, flags):
+            if path == "/proc/102/exe":
+                os.lseek(fd, 0, os.SEEK_SET)
+                dup = os.dup(fd)
+                opened.append((dup, exe_stat))
+                return dup
+            assert path == "/proc/102/root/runtime/llama-server"
+            assert flags & os.O_NOFOLLOW
+            dup = os.dup(fd)
+            opened.append((dup, guest_stat))
+            return dup
+
+        stat_by_fd = {}
+
+        def fake_fstat(d):
+            return stat_by_fd[d]
+
+        def tracked_open(path, flags):
+            d = fake_open(path, flags)
+            stat_by_fd[d] = opened[-1][1]
+            return d
+
+        monkeypatch.setattr(peer, "fcntl", fake_fcntl)
+        monkeypatch.setattr(
+            peer,
+            "os",
+            OSView(
+                open=tracked_open,
+                fstat=fake_fstat,
+                fstatvfs=lambda d: SimpleNamespace(f_flag=os.ST_RDONLY),
+            ),
+        )
+        pin = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        assert peer._sealed_executable(102, pin) == (131, 12)
+        with pytest.raises(ValueError, match="digest"):
+            peer._sealed_executable(102, {**pin, "sha256": "0" * 64})
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["nlink", "mode", "writable_vfs", "uid", "guest_missing", "guest_inode", "guest_size"],
+)
+def test_executable_hash_rejects_unsafe_readonly_bound_executable(monkeypatch, case):
+    data = b"synthetic readonly bound executable\x00" * 5
+    fd = os.memfd_create("synthetic-ro-bind-bad", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        os.write(fd, data)
+        os.lseek(fd, 0, os.SEEK_SET)
+        exe_stat = SimpleNamespace(
+            st_dev=131,
+            st_ino=12,
+            st_size=len(data),
+            st_mode=stat.S_IFREG | (0o700 if case == "mode" else 0o500),
+            st_nlink=1 if case == "nlink" else 0,
+            st_uid=os.geteuid() + (1 if case == "uid" else 0),
+        )
+        guest_stat = SimpleNamespace(
+            st_dev=131,
+            st_ino=99 if case == "guest_inode" else 12,
+            st_size=len(data) + (1 if case == "guest_size" else 0),
+            st_mode=stat.S_IFREG | 0o500,
+            st_nlink=0,
+            st_uid=os.geteuid(),
+        )
+        stat_by_fd = {}
+
+        def fake_open(path, flags):
+            if path == "/proc/102/exe":
+                os.lseek(fd, 0, os.SEEK_SET)
+                d = os.dup(fd)
+                stat_by_fd[d] = exe_stat
+                return d
+            if case == "guest_missing":
+                raise FileNotFoundError(path)
+            d = os.dup(fd)
+            stat_by_fd[d] = guest_stat
+            return d
+
+        monkeypatch.setattr(
+            peer,
+            "fcntl",
+            SimpleNamespace(
+                F_GET_SEALS=fcntl.F_GET_SEALS,
+                F_SEAL_SEAL=fcntl.F_SEAL_SEAL,
+                fcntl=lambda *args: fcntl.F_SEAL_SEAL,
+            ),
+        )
+        monkeypatch.setattr(
+            peer,
+            "os",
+            OSView(
+                open=fake_open,
+                fstat=lambda d: stat_by_fd[d],
+                fstatvfs=lambda d: SimpleNamespace(
+                    f_flag=0 if case == "writable_vfs" else os.ST_RDONLY
+                ),
+            ),
+        )
+        pin = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        with pytest.raises(ValueError, match="immutable sealed"):
+            peer._sealed_executable(102, pin)
     finally:
         os.close(fd)

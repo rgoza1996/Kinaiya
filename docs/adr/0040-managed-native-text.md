@@ -40,15 +40,20 @@ it. No downloads, automatic discovery, arbitrary command arguments or fallback
 provider run on this path.
 
 Parents read the small manifest and input metadata. The granted child alone
-copies/hashes model and runtime files into sealed memfds, then exposes only
-those inherited descriptors through exact guest symlinks to `/proc/self/fd/N`.
-The asset bytes remain sealed; no mutable copy replaces them. Bubblewrap's
-FD-bind source canonicalization cannot resolve anonymous memfds, which the
-first actual startup attempt demonstrated before native/model loading. Unused
-inherited descriptors survive into the payload, including its dynamic loader;
-the trusted native process owns those descriptors and namespace-local links.
-Other opened inputs/control descriptors are closed or close-on-exec. This
-composition preserves the base sandbox's private
+copies/hashes model and runtime files into sealed memfds. To avoid Ubuntu
+26.04's default `bwrap` AppArmor profile denying `execve` on disconnected
+memfd paths (`#481`), `/runtime/llama-server` (`<= 64 MiB`) is mounted via
+`bwrap --perms 0500 --ro-bind-data <sealed_fd> /runtime/llama-server` into an
+unlinked mode `0500` read-only container `tmpfs` bind mount (consuming and
+closing the descriptor before exec), with pre-exec `RLIMIT_FSIZE` bounded to
+the pinned executable byte count and `ulimit -H -S -f 0 && exec ...` restoring
+zero hard/soft `RLIMIT_FSIZE` prior to native execution. `/model.gguf` and
+`/vendor/*` retain zero-copy exact guest symlinks to their inherited sealed
+memfd descriptors (`/proc/self/fd/N`). Bubblewrap's FD-bind source
+canonicalization cannot resolve anonymous memfds, which the first actual
+startup attempt demonstrated before native/model loading. Other opened
+inputs/control descriptors are closed or close-on-exec. This composition
+preserves the base sandbox's private
 PID/network/user/UTS/IPC/cgroup namespaces, fresh `/proc` and `/dev`, and private
 IPC workspace. It mounts no broad runtime/vendor directory or host GPU/sysfs
 tree. The CPU worker retains its explicit address-space, file/core and
@@ -66,7 +71,12 @@ used as streaming evidence.
 
 The trusted endpoint verifies private directory/socket inodes, SO_PEERCRED,
 UID, exact Manager outer identity, bounded stable ancestry, isolated native/init
-PID and network namespaces, and the native executable's sealed bytes/inode.
+PID and network namespaces, and the native executable's immutable bytes/inode:
+either all four `memfd` seals when `F_GET_SEALS` reports a sealing memfd, or
+(for `bwrap --ro-bind-data` on kernels returning `EINVAL` or tmpfs
+`F_SEAL_SEAL`) an owner-owned unlinked (`st_nlink == 0`) mode `0500` read-only
+(`ST_RDONLY`) inode matching `/proc/PID/root/runtime/llama-server` (`O_NOFOLLOW`),
+followed by full chunked SHA-256 verification.
 It retains observer pidfds independently of Manager. After hashing an opened
 executable, it checks the current `/proc/PID/exe` inode again: `exec` can preserve
 PID, start time and namespaces. A ready lease binds the exact opaque

@@ -6,6 +6,7 @@ extinguished; an empty outer process group alone does not establish that fact.
 """
 
 import asyncio
+import errno
 import hashlib
 import os
 import socket
@@ -49,6 +50,38 @@ def _namespaces(pid):
     return nspid, spaces
 
 
+def _verify_readonly_bound_executable(pid, fd, before):
+    """Accept bwrap --ro-bind-data executable only when unlinked, 0500, and ST_RDONLY."""
+    _need(
+        before.st_uid == os.geteuid()
+        and before.st_nlink == 0
+        and stat.S_IMODE(before.st_mode) == 0o500
+        and bool(os.fstatvfs(fd).f_flag & os.ST_RDONLY),
+        "Native executable is not an immutable sealed input",
+    )
+    try:
+        guest_fd = os.open(
+            f"/proc/{pid}/root/runtime/llama-server",
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        )
+    except OSError as exc:
+        raise ValueError("Native executable is not an immutable sealed input") from exc
+    try:
+        guest = os.fstat(guest_fd)
+        _need(
+            stat.S_ISREG(guest.st_mode)
+            and guest.st_uid == os.geteuid()
+            and guest.st_nlink == 0
+            and stat.S_IMODE(guest.st_mode) == 0o500
+            and (guest.st_dev, guest.st_ino, guest.st_size)
+            == (before.st_dev, before.st_ino, before.st_size)
+            and bool(os.fstatvfs(guest_fd).f_flag & os.ST_RDONLY),
+            "Native executable is not an immutable sealed input",
+        )
+    finally:
+        os.close(guest_fd)
+
+
 def _sealed_executable(pid, pin):
     """Open the observed process's executable, not a mutable owner pathname."""
     _need(
@@ -64,10 +97,21 @@ def _sealed_executable(pid, pin):
             stat.S_ISREG(before.st_mode) and before.st_size == pin["bytes"],
             "Native executable size/type changed",
         )
-        _need(
-            fcntl.fcntl(fd, fcntl.F_GET_SEALS) & _SEALS == _SEALS,
-            "Native executable is not an immutable sealed input",
-        )
+        try:
+            seals = fcntl.fcntl(fd, fcntl.F_GET_SEALS)
+        except OSError as exc:
+            _need(
+                exc.errno == errno.EINVAL,
+                "Native executable is not an immutable sealed input",
+            )
+            _verify_readonly_bound_executable(pid, fd, before)
+        else:
+            if seals & _SEALS != _SEALS:
+                _need(
+                    seals == fcntl.F_SEAL_SEAL,
+                    "Native executable is not an immutable sealed input",
+                )
+                _verify_readonly_bound_executable(pid, fd, before)
         digest, count = hashlib.sha256(), 0
         while chunk := os.read(fd, 1024 * 1024):
             count += len(chunk)
