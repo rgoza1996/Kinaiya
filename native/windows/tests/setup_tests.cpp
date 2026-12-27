@@ -492,6 +492,14 @@ void TestPreflightAndLayoutSecurity() {
   // Step A AppContainer probe via RunHostPreflight
   PreflightReport rep = RunHostPreflight(lay, L"", true);
   if (!elevated) {
+    if (!rep.ok || rep.sandbox_probe != "step_a_passed") {
+      std::string py_u8;
+      kinaiya::win::WideToUtf8(rep.python.executable, py_u8);
+      std::cerr << "RunHostPreflight diagnostic: ok=" << (rep.ok ? "true" : "false")
+                << " sandbox_probe=" << rep.sandbox_probe
+                << " python=" << py_u8
+                << " error=" << rep.error << "\n";
+    }
     CHECK(rep.ok);
     CHECK(rep.sandbox_probe == "step_a_passed");
   } else {
@@ -505,7 +513,10 @@ void TestPreflightAndLayoutSecurity() {
     std::string probe_err;
     const bool probe_ok = RunStepAAppContainerProbe(py, probe_err);
     if (!probe_ok) {
-      std::cerr << "Step A AppContainer probe diagnostic: " << probe_err << "\n";
+      std::string py_u8;
+      kinaiya::win::WideToUtf8(py.executable, py_u8);
+      std::cerr << "Step A AppContainer probe diagnostic: python=" << py_u8
+                << " error=" << probe_err << "\n";
     }
     CHECK(probe_ok);
   }

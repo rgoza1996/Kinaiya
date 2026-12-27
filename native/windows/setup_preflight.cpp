@@ -453,8 +453,18 @@ bool RunInAppContainer(PSID ac_sid,
   if (!::CreatePipe(&out_r, &out_w, &sa, 0)) return false;
   ::SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
 
+  HANDLE nul_in = ::CreateFileW(
+      L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+      OPEN_EXISTING, 0, nullptr);
+  if (nul_in == INVALID_HANDLE_VALUE || nul_in == nullptr) {
+    ::CloseHandle(out_r);
+    ::CloseHandle(out_w);
+    return false;
+  }
+
   HANDLE job = ::CreateJobObjectW(nullptr, nullptr);
   if (job == nullptr) {
+    ::CloseHandle(nul_in);
     ::CloseHandle(out_r);
     ::CloseHandle(out_w);
     return false;
@@ -464,12 +474,13 @@ bool RunInAppContainer(PSID ac_sid,
   ::SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
 
   SIZE_T attr_size = 0;
-  ::InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+  ::InitializeProcThreadAttributeList(nullptr, 2, 0, &attr_size);
   std::vector<uint8_t> attr_buf(attr_size);
   LPPROC_THREAD_ATTRIBUTE_LIST attr_list =
       reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
-  if (!::InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
+  if (!::InitializeProcThreadAttributeList(attr_list, 2, 0, &attr_size)) {
     ::CloseHandle(job);
+    ::CloseHandle(nul_in);
     ::CloseHandle(out_r);
     ::CloseHandle(out_w);
     return false;
@@ -480,11 +491,17 @@ bool RunInAppContainer(PSID ac_sid,
   sec_cap.Capabilities = nullptr;
   sec_cap.CapabilityCount = 0;
   sec_cap.Reserved = 0;
+  HANDLE inherited_handles[2] = {nul_in, out_w};
   if (!::UpdateProcThreadAttribute(attr_list, 0,
                                    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-                                   &sec_cap, sizeof(sec_cap), nullptr, nullptr)) {
+                                   &sec_cap, sizeof(sec_cap), nullptr, nullptr) ||
+      !::UpdateProcThreadAttribute(attr_list, 0,
+                                   PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                   inherited_handles, sizeof(inherited_handles),
+                                   nullptr, nullptr)) {
     ::DeleteProcThreadAttributeList(attr_list);
     ::CloseHandle(job);
+    ::CloseHandle(nul_in);
     ::CloseHandle(out_r);
     ::CloseHandle(out_w);
     return false;
@@ -493,6 +510,7 @@ bool RunInAppContainer(PSID ac_sid,
   STARTUPINFOEXW si{};
   si.StartupInfo.cb = sizeof(si);
   si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  si.StartupInfo.hStdInput = nul_in;
   si.StartupInfo.hStdOutput = out_w;
   si.StartupInfo.hStdError = out_w;
   si.lpAttributeList = attr_list;
@@ -508,6 +526,7 @@ bool RunInAppContainer(PSID ac_sid,
       nullptr, cmdline.data(), nullptr, nullptr, TRUE,
       EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
       const_cast<LPWSTR>(env_block.data()), cwd.c_str(), &si.StartupInfo, &pi);
+  ::CloseHandle(nul_in);
   ::CloseHandle(out_w);
 
   if (!ok) {

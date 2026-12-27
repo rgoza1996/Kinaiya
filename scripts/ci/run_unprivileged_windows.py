@@ -428,7 +428,9 @@ def _spawn_as_ci_user(
     token = f"{os.getpid()}-{secrets.token_hex(4)}"
     out_log = logs_dir / f"out-{token}.log"
     err_log = logs_dir / f"err-{token}.log"
+    cmd_file = logs_dir / f"cmd-{token}.json"
     child_temp = resolved_temp / "t"
+    cmd_file.write_text(json.dumps(cmd), encoding="utf-8")
 
     env = os.environ.copy()
     for key in (
@@ -455,8 +457,8 @@ def _spawn_as_ci_user(
         str(err_log),
         "--temp-dir",
         str(child_temp),
-        "--",
-        *cmd,
+        "--cmd-file",
+        str(cmd_file),
     ]
     cmdline = ctypes.create_unicode_buffer(subprocess.list2cmdline(wrapped))
     env_bytes = _build_env_block(env)
@@ -479,6 +481,7 @@ def _spawn_as_ci_user(
         ctypes.byref(pi),
     )
     if not ok:
+        cmd_file.unlink(missing_ok=True)
         raise ctypes.WinError(ctypes.get_last_error())
 
     k32.CloseHandle(pi.hThread)
@@ -496,7 +499,7 @@ def _spawn_as_ci_user(
         return int(exit_code.value)
     finally:
         k32.CloseHandle(pi.hProcess)
-        for p in (out_log, err_log):
+        for p in (out_log, err_log, cmd_file):
             try:
                 p.unlink(missing_ok=True)
             except OSError:
@@ -595,14 +598,28 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-log", type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--err-log", type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--temp-dir", type=Path, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--cmd-file", type=Path, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(opts_argv)
 
     if args._verify_child:
         return _verify_child()
     if args._exec_child:
-        if args.out_log is None or args.err_log is None or args.temp_dir is None or not cmd:
+        if args.out_log is None or args.err_log is None or args.temp_dir is None:
             parser.error("missing internal _exec-child arguments")
-        return _exec_child(args.out_log, args.err_log, args.temp_dir, cmd)
+        if args.cmd_file is not None:
+            loaded = json.loads(args.cmd_file.read_text(encoding="utf-8"))
+            if (
+                not isinstance(loaded, list)
+                or not loaded
+                or not all(isinstance(a, str) for a in loaded)
+            ):
+                parser.error("--cmd-file must contain a non-empty JSON list of strings")
+            exec_cmd = loaded
+        else:
+            if not cmd:
+                parser.error("missing internal _exec-child command")
+            exec_cmd = cmd
+        return _exec_child(args.out_log, args.err_log, args.temp_dir, exec_cmd)
     if args.cleanup_ci_user is not None:
         return _cleanup_ci_user(args.cleanup_ci_user)
     if args.setup_ci_user is not None:
