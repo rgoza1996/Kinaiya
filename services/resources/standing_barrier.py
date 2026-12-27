@@ -145,14 +145,19 @@ class StandingBarrier:
         gate, db = self.gate, self.gate.db
         gate._schema()
         path = self.owner.state.path.parent / "resource-actions.sqlite"
-        info = path.stat(follow_symlinks=False)
-        if (
-            (info.st_dev, info.st_ino) != gate.file_identity
-            or info.st_mode & 0o077
-            or info.st_uid != os.geteuid()
-            or info.st_nlink != 1
-        ):
-            raise StandingUnavailable
+        from core.platform.fs import file_identity, open_nofollow
+        from core.platform.security import verify_owner_only
+
+        try:
+            fd = open_nofollow(path, os.O_RDONLY, share_for_replace=True)
+            try:
+                verify_owner_only(fd, is_dir=False, label=str(path))
+                if file_identity(fd) != gate.file_identity:
+                    raise StandingUnavailable
+            finally:
+                os.close(fd)
+        except OSError:
+            raise StandingUnavailable from None
         row = db.execute("SELECT type,sql FROM sqlite_schema WHERE name=?", (_TABLE,)).fetchone()
         columns = tuple(
             (r["name"], r["type"], r["notnull"], r["dflt_value"], r["pk"], r["hidden"])

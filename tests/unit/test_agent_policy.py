@@ -1,5 +1,6 @@
 """Unit tests for core.policy.ToolPolicy: scoping, grants, approvals."""
 
+import sys
 import time
 
 import pytest
@@ -38,7 +39,12 @@ def test_symlink_escape_denied(tmp_path):
     outside = tmp_path.parent / "outside-secret.txt"
     outside.write_text("secret")
     link = tmp_path / "link.txt"
-    link.symlink_to(outside)
+    try:
+        link.symlink_to(outside)
+    except OSError as exc:
+        if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
+            raise
+        pytest.skip("Windows file symlink requires Developer Mode")
     policy = make_policy(tmp_path, allow_write=True)
     with pytest.raises(PolicyDenied):
         policy.check_read("link.txt")
@@ -51,7 +57,12 @@ def test_symlink_dir_escape_denied(tmp_path):
     outside_dir.mkdir(exist_ok=True)
     (outside_dir / "x.txt").write_text("x")
     linkdir = tmp_path / "d"
-    linkdir.symlink_to(outside_dir)
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(outside_dir), str(linkdir))
+    else:
+        linkdir.symlink_to(outside_dir)
     policy = make_policy(tmp_path)
     with pytest.raises(PolicyDenied):
         policy.check_search("d")

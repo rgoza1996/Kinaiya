@@ -32,6 +32,7 @@ import select
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -60,6 +61,15 @@ RUN_LIMITS = PluginLimits(wall_timeout_s=10.0, cpu_s=10, memory_mb=256)
 
 def check_available() -> None:
     """Raise PluginSandboxUnavailable unless isolation can be established."""
+    if sys.platform == "win32":
+        from core.platform import win32_sandbox
+
+        ok, reason = win32_sandbox.is_available()
+        if not ok:
+            raise PluginSandboxUnavailable(f"Win32 sandbox unavailable: {reason}")
+        if not RUNNER_FILE.is_file():
+            raise PluginSandboxUnavailable("trusted plugin runner file missing")
+        return
     if not (os.path.isfile(BWRAP_BIN) and os.access(BWRAP_BIN, os.X_OK)):
         raise PluginSandboxUnavailable("bubblewrap not installed at /usr/bin/bwrap")
     if shutil.which("bwrap") is None:
@@ -285,39 +295,69 @@ def run_plugin(
         tempfile.TemporaryDirectory(prefix="plug-cand-") as cand_d,
         tempfile.TemporaryDirectory(prefix="plug-in-") as in_d,
         tempfile.TemporaryDirectory(prefix="plug-run-") as run_d,
+        tempfile.TemporaryDirectory(prefix="plug-work-") as work_d,
     ):
         Path(cand_d, "source.py").write_bytes(source_bytes)
         Path(in_d, "payload.json").write_bytes(raw)
         prepare_runner_dir(run_d)
-        argv = build_bwrap_argv(python, cand_d, run_d, in_d) + [
-            str(limits.cpu_s),
-            str(limits.memory_mb),
-            str(limits.nproc),
-        ]
-        try:
-            proc = subprocess.Popen(
-                argv,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
+        if sys.platform == "win32":
+            from core.platform import win32_sandbox
+
+            argv = [
+                python,
+                str(Path(run_d) / "_plugin_runner.py"),
+                str(Path(in_d) / "payload.json"),
+                str(Path(cand_d) / "source.py"),
+                str(limits.cpu_s),
+                str(limits.memory_mb),
+                str(limits.nproc),
+            ]
+            try:
+                returncode, out, err = win32_sandbox.run_pure_sandbox(
+                    argv,
+                    work_dir=Path(work_d),
+                    ro_dirs=(Path(cand_d), Path(in_d), Path(run_d)),
+                    memory_mb=limits.memory_mb,
+                    cpu_s=limits.cpu_s,
+                    wall_timeout_s=limits.wall_timeout_s,
+                    output_bytes=limits.output_bytes,
+                    cancel_event=cancel_event,
+                )
+            except win32_sandbox.SandboxUnavailableError as exc:
+                raise PluginSandboxUnavailable(f"failed to launch isolation: {exc}") from exc
+            except win32_sandbox.SandboxExecutionError as exc:
+                raise PluginCandidateFailure(str(exc)) from exc
+        else:
+            argv = build_bwrap_argv(python, cand_d, run_d, in_d) + [
+                str(limits.cpu_s),
+                str(limits.memory_mb),
+                str(limits.nproc),
+            ]
+            try:
+                proc = subprocess.Popen(
+                    argv,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+            except FileNotFoundError as exc:
+                raise PluginSandboxUnavailable(f"failed to launch isolation: {exc}") from exc
+            out, err = _communicate_bounded(
+                proc,
+                limit_bytes=limits.output_bytes,
+                timeout_s=limits.wall_timeout_s,
+                cancel_event=cancel_event,
             )
-        except FileNotFoundError as exc:
-            raise PluginSandboxUnavailable(f"failed to launch isolation: {exc}") from exc
-        out, err = _communicate_bounded(
-            proc,
-            limit_bytes=limits.output_bytes,
-            timeout_s=limits.wall_timeout_s,
-            cancel_event=cancel_event,
-        )
+            returncode = proc.returncode
         if cancel_event is not None and cancel_event.is_set():
             raise PluginCandidateFailure("candidate cancelled; group killed")
-        if proc.returncode != 0:
+        if returncode != 0:
             stderr = err.decode("utf-8", "replace")[-2000:]
-            if proc.returncode == 2 or "hx-limits-unavailable" in stderr:
+            if returncode == 2 or "hx-limits-unavailable" in stderr:
                 raise PluginSandboxUnavailable(f"resource limits unavailable: {stderr}")
             if "bwrap:" in stderr:
                 raise PluginSandboxUnavailable(f"isolation setup failed: {stderr}")
-            raise PluginCandidateFailure(f"isolated runner exited {proc.returncode}: {stderr}")
+            raise PluginCandidateFailure(f"isolated runner exited {returncode}: {stderr}")
         if len(out) > limits.output_bytes:
             raise PluginCandidateFailure("runner returned oversize document")
         try:

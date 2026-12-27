@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from core.platform.fs import is_reparse_point
 from services.common.owner_signin import (
     CHALLENGE_PATHS,
     HANDOFF_PATHS,
@@ -21,7 +22,12 @@ from services.common.owner_signin import (
     get_handoff_cookie_name,
     parse_handoff_cookie,
 )
-from services.distribution.installation import InstallError, current_receipt, operation_lock
+from services.distribution.installation import (
+    InstallError,
+    active_generation_dir,
+    current_receipt,
+    operation_lock,
+)
 
 FORBIDDEN_ASSET_NAMES = frozenset(
     {
@@ -39,12 +45,12 @@ FORBIDDEN_ASSET_NAMES = frozenset(
 def web_root(source):
     root = source / "apps/kinaiya_flutter/build/web"
     if (
-        root.is_symlink()
+        is_reparse_point(root)
         or not (root / "index.html").is_file()
         or not (root / "main.dart.js").is_file()
     ):
         raise InstallError(
-            "No matching prebuilt web assets. Install a release bundle (kinaiya install) or developer path: install Flutter SDK, then flutter build web in apps/kinaiya_flutter; see docs/linux-installation.md"
+            "No matching prebuilt web assets. Install a release bundle (kinaiya install) or developer path: install Flutter SDK, then flutter build web in apps/kinaiya_flutter; see docs/linux-installation.md or docs/windows-installation.md"
         )
     return root
 
@@ -53,11 +59,12 @@ def web_bundle_dir(layout, *, fallback_source: Path | None = None) -> Path:
     """Resolve and verify the matching-release Flutter web bundle directory."""
     if (layout.install / "layout.json").exists():
         receipt = current_receipt(layout)
-        if receipt is None:
+        generation = active_generation_dir(layout)
+        if receipt is None or generation is None:
             raise InstallError(
                 "No active managed release. Install a release bundle ('kinaiya install') or build apps/kinaiya_flutter/build/web with 'flutter build web'."
             )
-        source = (layout.install / "current").resolve() / receipt["source"]
+        source = generation / receipt["source"]
         return web_root(source)
     return web_root(fallback_source if fallback_source is not None else layout.install)
 
@@ -332,9 +339,10 @@ def serve_web(layout, *, port: int = 8780):
         raise InstallError("Web loopback port must be an integer between 1 and 65535")
     with operation_lock(layout.install / "runtime.lock", shared=True):
         receipt = current_receipt(layout)
-        if receipt is None:
+        generation = active_generation_dir(layout)
+        if receipt is None or generation is None:
             raise InstallError("Managed release required; use the explicit Flutter developer path")
-        source = (layout.install / "current").resolve() / receipt["source"]
+        source = generation / receipt["source"]
         root = web_root(source)
         broker = LocalOwnerSignInBroker(
             layout.data,

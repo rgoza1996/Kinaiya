@@ -13,6 +13,15 @@ from contextlib import contextmanager
 from itertools import islice
 from pathlib import Path
 
+from core.platform.fs import (
+    file_identity,
+    fsync_dir,
+    has_reparse_point_ancestor,
+    is_reparse_point,
+    open_nofollow,
+)
+from core.platform.security import ensure_owner_dir, harden_owner_only, verify_owner_only
+from core.platform.storage import open_protected_sqlite
 from packages.contracts.core_subsystems import (
     MAX_CORE_SUBSYSTEM_CHANGES,
     MAX_CORE_SUBSYSTEM_INTEGER,
@@ -64,16 +73,19 @@ def _decode(raw):
 
 
 def _identity(path, fd):
-    original, actual = os.fstat(fd), path.stat(follow_symlinks=False)
-    if (
-        (original.st_dev, original.st_ino) != (actual.st_dev, actual.st_ino)
-        or not stat.S_ISREG(actual.st_mode)
-        or actual.st_uid != os.geteuid()
-        or actual.st_nlink != 1
-        or actual.st_mode & 0o077
-        or actual.st_size > _MAX_FILE_BYTES
-    ):
-        raise CoreSubsystemUnavailable
+    try:
+        verify_owner_only(fd, is_dir=False, label=str(path))
+        st = os.fstat(fd)
+        if st.st_size > _MAX_FILE_BYTES:
+            raise CoreSubsystemUnavailable
+        check_fd = open_nofollow(path, os.O_RDONLY, share_for_replace=True)
+        try:
+            if file_identity(check_fd) != file_identity(fd):
+                raise CoreSubsystemUnavailable
+        finally:
+            os.close(check_fd)
+    except (OSError, ValueError):
+        raise CoreSubsystemUnavailable from None
 
 
 def _schema(db):
@@ -207,7 +219,7 @@ class CoreSubsystemSettings:
         self.db = None
         try:
             self.db, created = _storage(self.path, workspace, report_created=True)
-            self._fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            self._fd = open_nofollow(self.path, os.O_RDONLY, share_for_replace=True)
             _identity(self.path, self._fd)
             self.db.execute("PRAGMA busy_timeout=500")
             self.db.execute("PRAGMA synchronous=FULL")
@@ -416,16 +428,9 @@ def _read_existing(data_dir, workspace):
         return
     fd, db = None, None
     try:
-        if path != path.resolve() or path.is_relative_to(Path(workspace).resolve()):
-            raise CoreSubsystemUnavailable
-        parent = path.parent.stat()
-        if parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
-            raise CoreSubsystemUnavailable
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        db = open_protected_sqlite(path, workspace, readonly=True, timeout=0.5)
+        fd = open_nofollow(path, os.O_RDONLY, share_for_replace=True)
         _identity(path, fd)
-        # Bind SQLite's read to the original file capability, not another path
-        # lookup. This is a Linux host service, not a cross-platform file API.
-        db = sqlite3.connect(f"file:/proc/self/fd/{fd}?mode=ro", uri=True, timeout=0.5)
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN")
@@ -510,24 +515,44 @@ def host_mode_reader(config_path, workspace):
     workspace = Path(workspace).resolve()
 
     def read():
-        if path != path.resolve() or path.is_relative_to(workspace):
+        if (
+            is_reparse_point(path)
+            or has_reparse_point_ancestor(path.parent)
+            or path != path.resolve()
+            or path.is_relative_to(workspace)
+        ):
             raise CoreSubsystemUnavailable
-        with path.open("rb") as stream:
-            original = os.fstat(stream.fileno())
-            if (
-                not stat.S_ISREG(original.st_mode)
-                or original.st_uid != os.geteuid()
-                or original.st_mode & 0o022
-                or original.st_size > 4 * 1024 * 1024
-            ):
+        fd = open_nofollow(path, os.O_RDONLY, share_for_replace=True)
+        try:
+            if os.name != "nt":
+                original = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(original.st_mode)
+                    or original.st_uid != os.geteuid()
+                    or original.st_mode & 0o022
+                    or original.st_size > 4 * 1024 * 1024
+                ):
+                    raise CoreSubsystemUnavailable
+            else:
+                try:
+                    verify_owner_only(fd, is_dir=False, label=str(path))
+                except OSError:
+                    raise CoreSubsystemUnavailable from None
+                original = os.fstat(fd)
+                if original.st_size > 4 * 1024 * 1024:
+                    raise CoreSubsystemUnavailable
+            opened_id = file_identity(fd)
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                raw = stream.read(4 * 1024 * 1024 + 1)
+            check_fd = open_nofollow(path, os.O_RDONLY, share_for_replace=True)
+            try:
+                actual_id = file_identity(check_fd)
+            finally:
+                os.close(check_fd)
+            if len(raw) > 4 * 1024 * 1024 or actual_id != opened_id:
                 raise CoreSubsystemUnavailable
-            raw = stream.read(4 * 1024 * 1024 + 1)
-            actual = path.stat(follow_symlinks=False)
-            if len(raw) > 4 * 1024 * 1024 or (actual.st_dev, actual.st_ino) != (
-                original.st_dev,
-                original.st_ino,
-            ):
-                raise CoreSubsystemUnavailable
+        finally:
+            os.close(fd)
         config = json.loads(raw)
         if type(config) is not dict:
             raise CoreSubsystemUnavailable
@@ -540,11 +565,13 @@ def _request_directory(data_dir, workspace, *, create):
     path = Path(os.path.abspath(Path(data_dir) / "core-subsystem-requests"))
     if path != path.resolve() or path.is_relative_to(Path(workspace).resolve()):
         raise CoreSubsystemUnavailable
-    if create:
-        path.mkdir(mode=0o700, exist_ok=True)
-    info = path.stat(follow_symlinks=False)
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-        raise CoreSubsystemUnavailable
+    try:
+        if create:
+            ensure_owner_dir(path)
+        else:
+            verify_owner_only(path, is_dir=True, label=str(path))
+    except OSError:
+        raise CoreSubsystemUnavailable from None
     return path
 
 
@@ -577,22 +604,21 @@ def save_local_mode(config_path, data_dir, workspace, mode):
             >= MAX_CORE_SUBSYSTEM_CHANGES
         ):
             raise CoreSubsystemUnavailable
-        fd = os.open(
+        fd = open_nofollow(
             directory / (key + ".json"),
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
             0o600,
         )
+        try:
+            harden_owner_only(fd, is_dir=False)
+        except BaseException:
+            os.close(fd)
+            raise
         with os.fdopen(fd, "wb") as stream:
             stream.write((_encode(original.model_dump(mode="json")) + "\n").encode())
             stream.flush()
             os.fsync(stream.fileno())
-        directory_fd = os.open(
-            directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-        )
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        fsync_dir(directory)
         try:
             receipt = owner.change(original)
         except CoreSubsystemUnavailable:
@@ -627,7 +653,7 @@ def lookup_local_mode(data_dir, workspace, key):
         raise ValueError("Invalid Core subsystem request key")
     directory = _request_directory(data_dir, workspace, create=False)
     path = directory / (key + ".json")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    fd = open_nofollow(path, os.O_RDONLY, share_for_replace=True)
     try:
         _identity(path, fd)
         with os.fdopen(fd, "rb", closefd=False) as stream:

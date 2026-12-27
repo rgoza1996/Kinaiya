@@ -11,7 +11,6 @@ can never count as evidence.
 
 from __future__ import annotations
 
-import ctypes
 import importlib
 import json
 import os
@@ -28,11 +27,12 @@ def _apply_limits(cpu_s: int, mem_mb: int, nproc: int) -> None:
 
     CPU (the configured hard limit), address space, file size, and core
     dumps are required: if any cannot apply, the runner refuses to load
-    untrusted code. NPROC is intentionally not applied: inside the uid-0
-    user namespace the call can leak onto the host user while not reliably
-    containing the candidate, so process containment comes from the PID
-    namespace plus the host group-kill.
+    untrusted code. On Windows, the host Job Object enforces CPU, memory,
+    active-process=1, and UI limits before process resume.
     """
+    if sys.platform == "win32":
+        _ = (cpu_s, mem_mb, nproc)
+        return
     try:
         import resource
     except ImportError as exc:
@@ -71,7 +71,13 @@ def _restrict_syscalls() -> None:
     All source, JSON and permitted stdlib modules are loaded first. Python
     introspection can bypass static checks, but cannot remove this filter.
     Unsupported kernels/libraries refuse execution before candidate code.
+    On Windows, kernel AppContainer + WIN32K_DISABLE + Job ACTIVE_PROCESS=1
+    are already applied before process resume.
     """
+    if sys.platform == "win32":
+        return
+    import ctypes
+
     try:
         lib = ctypes.CDLL("libseccomp.so.2", use_errno=True)
         lib.seccomp_init.argtypes = [ctypes.c_uint32]

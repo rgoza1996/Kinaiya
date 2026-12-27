@@ -4,12 +4,13 @@ import os
 import stat
 from pathlib import Path
 
+from core.platform.fs import open_nofollow
 from core.plugins.errors import PluginIntegrityError
 
 
 def read_bytes(path: Path, maximum: int) -> bytes:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = open_nofollow(path, os.O_RDONLY, share_for_replace=True)
         with os.fdopen(fd, "rb") as source:
             info = os.fstat(source.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:

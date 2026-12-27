@@ -7,7 +7,6 @@ a quiet control channel nor a timeout is treated as cleanup or native authority.
 
 import ctypes
 import errno
-import fcntl
 import json
 import os
 import select
@@ -19,6 +18,14 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+
+if sys.platform == "win32":
+    pytest.skip(
+        "Linux memfd/fcntl media bootstrap tests; see test_windows_phase2_media.py for Windows",
+        allow_module_level=True,
+    )
+
+import fcntl
 
 _SCRIPT = Path(__file__).resolve().parents[2] / "packages/resources/_media_bootstrap.py"
 _NONCE = "a" * 32

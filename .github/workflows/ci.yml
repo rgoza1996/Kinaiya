@@ -8,7 +8,7 @@ on:
       suite:
         description: Trusted runner qualification (host admission policy also applies)
         type: choice
-        options: [smoke, media, native, compat, workspace, full, flutter, android]
+        options: [smoke, media, native, compat, workspace, full, flutter, android, windows]
         default: smoke
       python:
         description: Python version for manual full/media qualification
@@ -233,6 +233,123 @@ jobs:
       - run: python scripts/export_contracts.py && git diff --exit-code packages/contracts/schemas
       - name: Dependency audit
         run: python -m pip_audit -r requirements-dev.lock --disable-pip
+
+  windows:
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'full' || inputs.suite == 'windows'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.python != 'all' && format('["{0}"]', inputs.python) || '["3.11","3.12","3.13","3.14"]') }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements-dev.lock
+      - run: python -m pip install --require-hashes -r requirements-dev.lock
+      - run: python -m pip install --no-deps -e .
+      - name: Verify Win32 AppContainer/LPAC sandbox preflight
+        run: python -m core.platform.win32_sandbox --preflight-probe
+      - run: python -m ruff check .
+      - run: python -m ruff format --check .
+      - name: Build and test native Windows setup executables
+        shell: pwsh
+        run: |
+          $setupBuildDir = Join-Path $env:RUNNER_TEMP ("kinaiya-win-setup-" + "${{ matrix.python }}")
+          cmake -S native/windows -B $setupBuildDir -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build $setupBuildDir --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir $setupBuildDir -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setupExe = @(
+            (Join-Path $setupBuildDir "Release\kinaiya-setup.exe"),
+            (Join-Path $setupBuildDir "kinaiya-setup.exe")
+          ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          if (-not $setupExe) {
+            throw "Built kinaiya-setup.exe not found under $setupBuildDir"
+          }
+          "KINAIYA_SETUP_EXE=$setupExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Run Windows unit, adversarial NTFS, sandbox escape, and lifecycle suite
+        run: python -m pytest -m "not live and not sandbox" -q
+      - name: Run Windows installer lifecycle qualification
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP ("kinaiya-qualify-win-" + "${{ matrix.python }}")
+          $evidence = Join-Path $env:RUNNER_TEMP ("windows-install-evidence-" + "${{ matrix.python }}" + ".json")
+          python -m scripts.qualify_windows_install --root $root --evidence $evidence --setup-exe $env:KINAIYA_SETUP_EXE --require-native-setup
+      - name: Verify contract schemas unchanged
+        shell: pwsh
+        run: |
+          python scripts/export_contracts.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code packages/contracts/schemas
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  windows-flutter:
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'windows' || inputs.suite == 'flutter' || (inputs.suite == 'full' && inputs.python == 'all' && inputs.architecture == 'both')
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      FLUTTER_SUPPRESS_ANALYTICS: 'true'
+    defaults:
+      run:
+        working-directory: apps/kinaiya_flutter
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build and run native Windows C++ unit tests
+        working-directory: .
+        run: |
+          $buildDir = Join-Path $env:RUNNER_TEMP "kinaiya-win-cpp-tests"
+          cmake -S apps/kinaiya_flutter/windows/tests -B $buildDir -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build $buildDir --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir $buildDir -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install pinned official Flutter SDK
+        working-directory: .
+        run: |
+          $flutterDir = Join-Path $env:RUNNER_TEMP "flutter"
+          git init $flutterDir
+          git -C $flutterDir remote add origin https://github.com/flutter/flutter.git
+          git -C $flutterDir fetch --depth=1 origin refs/tags/3.47.8:refs/tags/3.47.8
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rev = (git -C $flutterDir rev-parse refs/tags/3.47.8).Trim()
+          if ($rev -ne '737ba8f885dc774b53b442759999a312c9461e4e') { throw "Unexpected Flutter commit: $rev" }
+          git -C $flutterDir checkout --detach 737ba8f885dc774b53b442759999a312c9461e4e
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "$flutterDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$flutterDir\bin\flutter.bat" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - run: |
+          flutter pub get --enforce-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - run: |
+          dart format --output=none --set-exit-if-changed lib test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - run: |
+          flutter analyze
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - run: |
+          flutter test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - run: |
+          flutter build windows --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kinaiya-flutter-windows
+          path: apps/kinaiya_flutter/build/windows/x64/runner/Release
+          if-no-files-found: error
 
   flutter:
     if: github.event_name != 'workflow_dispatch' || inputs.suite == 'flutter' || (inputs.suite == 'full' && inputs.python == 'all' && inputs.architecture == 'both')

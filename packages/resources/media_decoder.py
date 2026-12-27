@@ -29,18 +29,18 @@ not the wire payload counter. Neither mechanism is a heap/RSS guarantee.
 
 from __future__ import annotations
 
-import fcntl
+import argparse
 import hashlib
 import importlib
 import io
 import math
 import os
-import resource
 import signal
 import socket
 import stat
 import struct
 import sys
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -51,6 +51,62 @@ from services.common.media_decoder_wire import (
     decoder_request_v2_json,
     decoder_response_v2_bytes,
 )
+
+IS_WINDOWS = sys.platform == "win32"
+if not IS_WINDOWS:
+    import fcntl
+    import resource
+
+
+def _pread(fd: int, count: int, offset: int) -> bytes:
+    if not IS_WINDOWS:
+        return os.pread(fd, count, offset)
+    os.lseek(fd, offset, os.SEEK_SET)
+    return os.read(fd, count)
+
+
+class _PipeChannel:
+    """Windows anonymous pipe control channel adapter matching socket interface."""
+
+    def __init__(self, in_handle: int, out_handle: int) -> None:
+        self._in = in_handle
+        self._out = out_handle
+        self._timeout: float | None = None
+
+    def settimeout(self, value: float | None) -> None:
+        self._timeout = None if value is None else float(value)
+
+    def recv(self, count: int) -> bytes:
+        from packages.resources._win32_job import pipe_available_bytes, read_handle
+
+        deadline = None if self._timeout is None else time.monotonic() + self._timeout
+        while True:
+            try:
+                avail = pipe_available_bytes(self._in)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 109:  # ERROR_BROKEN_PIPE
+                    return b""
+                raise
+            if avail > 0:
+                return read_handle(self._in, min(count, avail))
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Media decoder control pipe recv timed out")
+            time.sleep(0.005)
+
+    def sendall(self, data: bytes) -> None:
+        from packages.resources._win32_job import write_handle_all
+
+        write_handle_all(self._out, data)
+
+    def close(self) -> None:
+        from packages.resources._win32_job import close_handle
+
+        if self._in:
+            h, self._in = self._in, 0
+            close_handle(h)
+        if self._out:
+            h, self._out = self._out, 0
+            close_handle(h)
 
 
 class DecoderError(ValueError):
@@ -153,7 +209,7 @@ class _Source(io.RawIOBase):
         if self.closed or type(size) is not int:
             _fail("bad_packet")
         size = self.chunk if size < 0 else min(size, self.chunk)
-        value = os.pread(self.fd, min(size, self.identity[2] - self.position), self.position)
+        value = _pread(self.fd, min(size, self.identity[2] - self.position), self.position)
         self.position += len(value)
         self.check()
         return value
@@ -365,13 +421,17 @@ class Decoder:
     def __init__(self, channel, source_fd=4):
         self.channel, self.source_fd = channel, source_fd
         info = os.fstat(source_fd)
-        flags = fcntl.fcntl(source_fd, fcntl.F_GETFL)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or flags & os.O_ACCMODE != os.O_RDONLY
-            or flags & os.O_PATH
-        ):
-            _fail("bad_packet")
+        if IS_WINDOWS:
+            if not stat.S_ISREG(info.st_mode):
+                _fail("bad_packet")
+        else:
+            flags = fcntl.fcntl(source_fd, fcntl.F_GETFL)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or flags & os.O_ACCMODE != os.O_RDONLY
+                or flags & os.O_PATH
+            ):
+                _fail("bad_packet")
         self.identity = self._identity(info)
         self.request_identity = None
         self.profile = self.observation = self.container = self.plan = None
@@ -389,9 +449,14 @@ class Decoder:
         self.segment_cpu = self.segment_wall = 0.0
         self.cpu_spent = self.wall_spent = 0.0
         self._armed = False
-        self.cpu_ceiling = resource.getrlimit(resource.RLIMIT_CPU)[0]
-        alarm, _ = signal.getitimer(signal.ITIMER_REAL)
-        self.wall_ceiling = None if alarm <= 0 else time.monotonic() + alarm
+        self._win32_timer: threading.Timer | None = None
+        if IS_WINDOWS:
+            self.cpu_ceiling = None
+            self.wall_ceiling = None
+        else:
+            self.cpu_ceiling = resource.getrlimit(resource.RLIMIT_CPU)[0]
+            alarm, _ = signal.getitimer(signal.ITIMER_REAL)
+            self.wall_ceiling = None if alarm <= 0 else time.monotonic() + alarm
 
     @staticmethod
     def _identity(info):
@@ -420,6 +485,15 @@ class Decoder:
         if remaining <= 0:
             _fail("bound")
         self.channel.settimeout(remaining)
+        if IS_WINDOWS:
+            if self._win32_timer is not None:
+                self._win32_timer.cancel()
+            timer = threading.Timer(remaining, lambda: os._exit(2))
+            timer.daemon = True
+            timer.start()
+            self._win32_timer = timer
+            self._armed = True
+            return
         signal.setitimer(signal.ITIMER_REAL, remaining)
         # The kernel CPU soft limit remains cumulative over this original PID.
         # Raising a later segment's soft boundary does not reset CPU consumed.
@@ -437,6 +511,16 @@ class Decoder:
 
     def _limits(self, profile):
         limit = profile.limits
+        if IS_WINDOWS:
+            from packages.resources._win32_job import set_process_affinity_count
+
+            try:
+                set_process_affinity_count(limit.decode.cpu_affinity_count)
+            except Exception:
+                _fail("unavailable")
+            if not 0 < self.identity[2] <= limit.source.file_bytes:
+                _fail("bound")
+            return
         soft, hard = resource.getrlimit(resource.RLIMIT_AS)
         address = limit.decode.address_space_bytes
         if soft != resource.RLIM_INFINITY:
@@ -455,7 +539,7 @@ class Decoder:
         digest, offset = hashlib.sha256(), 0
         while offset < self.identity[2]:
             self._check()
-            raw = os.pread(
+            raw = _pread(
                 self.source_fd,
                 min(
                     m.MAX_MEDIA_BODY_BYTES,
@@ -494,7 +578,7 @@ class Decoder:
             self.profile.limits.decode.probe_metadata_bytes,
             m.MAX_MEDIA_BODY_BYTES,
         )
-        raw = os.pread(self.source_fd, maximum, 0)
+        raw = _pread(self.source_fd, maximum, 0)
 
         def vint(offset, *, identifier=False):
             if offset >= len(raw) or raw[offset] == 0:
@@ -531,7 +615,7 @@ class Decoder:
             _fail()
 
     def _container_kind(self):
-        head = os.pread(self.source_fd, 32, 0)
+        head = _pread(self.source_fd, 32, 0)
         if head.startswith(b"\x89PNG\r\n\x1a\n"):
             return "png", "png_pipe"
         if head.startswith(b"\xff\xd8\xff"):
@@ -546,7 +630,7 @@ class Decoder:
         offset = inspected = 0
         while offset + 8 <= self.identity[2]:
             self._check()
-            box = os.pread(self.source_fd, 16, offset)
+            box = _pread(self.source_fd, 16, offset)
             size = int.from_bytes(box[:4], "big")
             header_size = 8
             if size == 1:
@@ -1365,6 +1449,9 @@ class Decoder:
                 return
 
     def close(self):
+        if self._win32_timer is not None:
+            self._win32_timer.cancel()
+            self._win32_timer = None
         while self.containers:
             container = self.containers.pop()
             container.close()
@@ -1374,6 +1461,26 @@ def main():
     """No argv paths/configuration, stdout protocol or descriptor replacement."""
     decoder = channel = None
     try:
+        if IS_WINDOWS:
+            import msvcrt
+
+            parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+            parser.add_argument("--control-in-handle", type=int, required=True)
+            parser.add_argument("--control-out-handle", type=int, required=True)
+            parser.add_argument("--source-handle", type=int, required=True)
+            parsed = parser.parse_args(sys.argv[1:])
+            handles = (
+                parsed.control_in_handle,
+                parsed.control_out_handle,
+                parsed.source_handle,
+            )
+            if any(h <= 0 for h in handles) or len(set(handles)) != 3:
+                _fail("bad_packet")
+            channel = _PipeChannel(parsed.control_in_handle, parsed.control_out_handle)
+            source_fd = msvcrt.open_osfhandle(parsed.source_handle, os.O_RDONLY | os.O_BINARY)
+            decoder = Decoder(channel, source_fd=source_fd)
+            decoder.run()
+            return 0
         if len(sys.argv) != 1:
             _fail("bad_packet")
         channel = socket.socket(fileno=3)

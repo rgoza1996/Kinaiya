@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from core.platform.security import ensure_owner_dir, harden_owner_only
 from packages.providers import owned_unix_http
 from packages.providers.prompt_budget import binding_digest, request_digest
 from packages.providers.text import ProviderCleanupError, ProviderError
@@ -43,8 +44,8 @@ class Lease:
 @pytest.fixture
 def endpoint(tmp_path):
     directory = tmp_path / "native"
-    directory.mkdir(mode=0o700)
-    (directory / "ipc").mkdir(mode=0o700)
+    ensure_owner_dir(directory)
+    ensure_owner_dir(directory / "ipc")
     value = gguf.GGUFEndpoint(
         directory,
         {
@@ -75,7 +76,7 @@ def retain(endpoint, *, identity=None, phase="exec_pending"):
     endpoint.ready = lease
     path = endpoint.directory / "phase.json"
     path.write_text(json.dumps({"version": 1, "pid": identity.pid, "phase": phase}))
-    path.chmod(0o600)
+    harden_owner_only(path)
     return lease
 
 

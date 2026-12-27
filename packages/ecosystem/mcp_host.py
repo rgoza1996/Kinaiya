@@ -52,6 +52,7 @@ from mcp.shared.message import SessionMessage
 from mcp.types import JSONRPCMessage
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from core.platform.fs import IS_WINDOWS
 from core.policy import ApprovalError, PolicyDenied, ToolPolicy
 from core.policy.tool_admission import MCPToolAdmission
 from services.agent.tools import _readonly_bindings, build_bwrap_args
@@ -440,7 +441,19 @@ def _kill_group_force(pid: int) -> None:
 
 
 async def _reap_with_timeout(process: Any) -> None:
-    """Wait for exit; escalate SIGTERM -> SIGKILL on the process group."""
+    """Wait for exit; escalate SIGTERM -> SIGKILL on the process group or TerminateJobObject."""
+    if IS_WINDOWS and hasattr(process, "terminate_job"):
+        try:
+            await anyio.to_thread.run_sync(process.wait, TERMINATION_TIMEOUT)
+            return
+        except TimeoutError:
+            pass
+        process.terminate_job(1)
+        try:
+            await anyio.to_thread.run_sync(process.wait, TERMINATION_TIMEOUT)
+        except TimeoutError:
+            pass
+        return
     try:
         with anyio.fail_after(TERMINATION_TIMEOUT):
             await process.wait()
@@ -531,6 +544,143 @@ def _http_client_for(
         limits=httpx.Limits(max_connections=4, max_keepalive_connections=0),
         headers={"Accept-Encoding": "identity", **(headers or {})},
     )
+
+
+@asynccontextmanager
+async def _bounded_stdio_transport_win32(
+    config: MCPConfig,
+    policy: ToolPolicy,
+    secret_env: dict[str, str],
+    secrets: list[str],
+    fatal: list[MCPError] | None = None,
+):
+    """Spawn Windows AppContainer stdio MCP server with lpEnvironment secrets & capped JSONL framing."""
+    from core.platform import win32_sandbox
+
+    if not policy.effective_shell:
+        raise PolicyDenied(f"mcp stdio server {config.id!r} requires the shell grant")
+    argv_check = [config.command or "", *config.args]
+    leaked = _stdio_relay.argv_contains_secret(argv_check, secrets)
+    if leaked is not None:
+        raise MCPTransportError("refusing to spawn: secret value present in argv")
+
+    try:
+        process = await anyio.to_thread.run_sync(
+            lambda: win32_sandbox.spawn_mcp_stdio(
+                config.command or "",
+                list(config.args),
+                workspace=policy.workspace,
+                deny_write=policy.deny_write,
+                network=policy.network,
+                readonly_roots=policy.readonly_roots,
+                protected_roots=policy.protected_roots,
+                secret_env=secret_env,
+                memory_bytes=MAX_STDIO_MEMORY_BYTES,
+                cpu_s=120,
+                layout_root=policy.workspace,
+            )
+        )
+    except win32_sandbox.SandboxPolicyError as exc:
+        raise PolicyDenied(str(exc)) from exc
+    except win32_sandbox.SandboxUnavailableError as exc:
+        raise MCPTransportError(f"mcp {config.id!r} Win32 sandbox unavailable: {exc}") from exc
+
+    read_writer, read_stream = anyio.create_memory_object_stream(0)
+    write_stream, write_reader = anyio.create_memory_object_stream(0)
+    err_holder: list[bytes] = [b""]
+    fatal_box: list[MCPError] = fatal if fatal is not None else []
+
+    async def stdout_reader() -> None:
+        buffer = bytearray()
+        try:
+            async with read_writer:
+                while True:
+                    chunk = await anyio.to_thread.run_sync(process.read_stdout_chunk, 65536)
+                    if not chunk:
+                        break
+                    buffer += chunk
+                    frames, over = _stdio_relay.frame_complete(buffer, FRAME_CAP)
+                    if over:
+                        process.terminate_job(1)
+                        fatal_box.append(
+                            MCPTransportError(
+                                f"mcp {config.id!r} stdout frame exceeds "
+                                f"{FRAME_CAP} bytes; killed without decoding"
+                            )
+                        )
+                        break
+                    for frame in frames:
+                        try:
+                            message = JSONRPCMessage.model_validate_json(frame)
+                        except Exception as exc:
+                            await read_writer.send(exc)
+                            continue
+                        await read_writer.send(SessionMessage(message))
+        except anyio.ClosedResourceError:
+            await anyio.lowlevel.checkpoint()
+
+    async def stdin_writer() -> None:
+        try:
+            async with write_reader:
+                while True:
+                    try:
+                        session_message = await write_reader.receive()
+                    except anyio.EndOfStream:
+                        break
+                    raw = (
+                        session_message.message.model_dump_json(
+                            by_alias=True, exclude_none=True
+                        ).encode("utf-8")
+                        + b"\n"
+                    )
+                    if len(raw) > INPUT_FRAME_CAP:
+                        process.terminate_job(1)
+                        fatal_box.append(
+                            MCPTransportError(
+                                f"mcp {config.id!r} outbound frame exceeds bounds; refused"
+                            )
+                        )
+                        break
+                    try:
+                        await anyio.to_thread.run_sync(process.write_stdin_bytes, raw)
+                    except OSError:
+                        break
+        except anyio.ClosedResourceError:
+            await anyio.lowlevel.checkpoint()
+
+    async def stderr_drain() -> None:
+        collected = bytearray()
+        try:
+            while True:
+                chunk = await anyio.to_thread.run_sync(process.read_stderr_chunk, 32768)
+                if not chunk:
+                    break
+                room = STDERR_CAP - len(collected)
+                if room > 0:
+                    collected += chunk[:room]
+        finally:
+            err_holder[0] = bytes(collected)
+
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(stdout_reader)
+            tg.start_soon(stdin_writer)
+            tg.start_soon(stderr_drain)
+            try:
+                yield read_stream, write_stream, err_holder
+            finally:
+                try:
+                    process.close_stdin()
+                except Exception:
+                    pass
+                try:
+                    await _reap_with_timeout(process)
+                finally:
+                    tg.cancel_scope.cancel()
+                await read_writer.aclose()
+                await write_stream.aclose()
+    finally:
+        process.cleanup()
 
 
 @asynccontextmanager
@@ -850,25 +1000,37 @@ class _ServerActor:
                     resolved[name] = value
             secrets = list(resolved.values())
             if config.transport == "stdio":
-                with _readonly_bindings(self._policy) as (bindings, descriptors):
-                    base = _bwrap_base_argv(config, self._policy, readonly_bindings=bindings)
-                    secret_env = {
-                        name: resolved[name] for name in config.env_secret_refs if name in resolved
-                    }
-                    argv, memfd = _secure_spawn_argv(base, secret_env)
-                    pass_fds = (*descriptors, *((memfd,) if memfd is not None else ()))
+                secret_env = {
+                    name: resolved[name] for name in config.env_secret_refs if name in resolved
+                }
+                if IS_WINDOWS:
                     fatal = []
                     entered = await stack.enter_async_context(
-                        _bounded_stdio_transport(
-                            config.id,
-                            argv,
+                        _bounded_stdio_transport_win32(
+                            config,
+                            self._policy,
+                            secret_env,
                             list(resolved.values()),
-                            config.timeout_seconds,
-                            memfd,
-                            pass_fds,
                             fatal,
                         )
                     )
+                else:
+                    with _readonly_bindings(self._policy) as (bindings, descriptors):
+                        base = _bwrap_base_argv(config, self._policy, readonly_bindings=bindings)
+                        argv, memfd = _secure_spawn_argv(base, secret_env)
+                        pass_fds = (*descriptors, *((memfd,) if memfd is not None else ()))
+                        fatal = []
+                        entered = await stack.enter_async_context(
+                            _bounded_stdio_transport(
+                                config.id,
+                                argv,
+                                list(resolved.values()),
+                                config.timeout_seconds,
+                                memfd,
+                                pass_fds,
+                                fatal,
+                            )
+                        )
                 read, write, err_holder = entered
                 stderr_holder = err_holder
             else:

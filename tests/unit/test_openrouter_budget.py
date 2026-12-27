@@ -1,8 +1,12 @@
 import json
 import os
+import subprocess
+import sys
 
 import pytest
 
+from core.platform.locking import lock_fd, unlock_fd
+from core.platform.security import ensure_owner_dir, harden_owner_only
 from packages.providers.openrouter_budget import CharacterBudget
 from packages.providers.speech import SpeechProviderError
 
@@ -48,16 +52,26 @@ def test_invalid_inputs_do_not_create_ledger(tmp_path, text):
 @pytest.mark.parametrize("kind", ["ledger", "lock", "parent"])
 def test_symlinks_do_not_redirect_budget(tmp_path, kind):
     safe, target = tmp_path / "safe", tmp_path / "target"
-    safe.mkdir(mode=0o700)
-    target.mkdir(mode=0o700)
+    ensure_owner_dir(safe)
+    ensure_owner_dir(target)
     path = safe / "ledger"
     if kind == "parent":
         link = tmp_path / "parent-link"
-        link.symlink_to(target, target_is_directory=True)
+        if sys.platform == "win32":
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            link.symlink_to(target, target_is_directory=True)
         path = link / "ledger"
     else:
         leaf = path if kind == "ledger" else safe / "ledger.lock"
-        leaf.symlink_to(target / "untouched")
+        try:
+            leaf.symlink_to(target / "untouched")
+        except OSError as exc:
+            if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
+                raise
+            pytest.skip("Windows file symlink requires Developer Mode")
     with pytest.raises(SpeechProviderError):
         CharacterBudget(path).admit("hello")
     assert not (target / "untouched").exists()
@@ -68,10 +82,17 @@ def test_insecure_or_hardlinked_ledger_refuses(tmp_path):
     path = tmp_path / "ledger"
     budget = CharacterBudget(path)
     budget.admit("hello")
-    os.chmod(path, 0o644)
+    if sys.platform == "win32":
+        subprocess.run(
+            ["icacls", str(path), "/grant", "Everyone:R"],
+            check=True,
+            capture_output=True,
+        )
+    else:
+        os.chmod(path, 0o644)
     with pytest.raises(SpeechProviderError):
         budget.admit("world")
-    os.chmod(path, 0o600)
+    harden_owner_only(path)
     os.link(path, tmp_path / "hardlink")
     with pytest.raises(SpeechProviderError):
         budget.admit("world")
@@ -117,15 +138,16 @@ def test_duplicate_json_keys_and_conflicting_receipts_refuse(tmp_path):
 
 
 def test_lock_contention_refuses_without_blocking_or_losing_costs(tmp_path):
-    import fcntl
-
     path = tmp_path / "ledger"
     budget = CharacterBudget(path)
     budget.admit("hello")
-    with open(str(path) + ".lock", "r+") as held:
-        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with pytest.raises(SpeechProviderError):
-            budget.admit("world")
+    with open(str(path) + ".lock", "r+b") as held:
+        lock_fd(held.fileno(), exclusive=True, nonblocking=True)
+        try:
+            with pytest.raises(SpeechProviderError):
+                budget.admit("world")
+        finally:
+            unlock_fd(held.fileno())
     assert len(json.loads(path.read_text())["calls"]) == 1
 
 
@@ -148,14 +170,26 @@ def test_failed_atomic_replace_keeps_previous_reservation(tmp_path, monkeypatch)
 def test_symlinked_ancestor_cannot_split_reservations(tmp_path):
     a, b = tmp_path / "a", tmp_path / "b"
     for path in (a, b):
-        (path / "private").mkdir(parents=True, mode=0o700)
+        ensure_owner_dir(path)
+        ensure_owner_dir(path / "private")
     alias = tmp_path / "alias"
-    alias.symlink_to(a, target_is_directory=True)
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(a), str(alias))
+    else:
+        alias.symlink_to(a, target_is_directory=True)
     budget = CharacterBudget(alias / "private" / "ledger", limit_usd="0.0000031")
     with pytest.raises(SpeechProviderError):
         budget.admit("hello")
-    alias.unlink()
-    alias.symlink_to(b, target_is_directory=True)
+    if sys.platform == "win32":
+        import _winapi
+
+        alias.rmdir()
+        _winapi.CreateJunction(str(b), str(alias))
+    else:
+        alias.unlink()
+        alias.symlink_to(b, target_is_directory=True)
     with pytest.raises(SpeechProviderError):
         budget.admit("hello")
     assert not (a / "private" / "ledger").exists()
@@ -164,7 +198,7 @@ def test_symlinked_ancestor_cannot_split_reservations(tmp_path):
 
 def test_replaced_directory_cannot_reset_an_existing_budget(tmp_path):
     parent = tmp_path / "private"
-    parent.mkdir(mode=0o700)
+    ensure_owner_dir(parent)
     budget = CharacterBudget(parent / "ledger", limit_usd="0.0000031")
     budget.admit("hello")
     parent.rename(tmp_path / "retained")

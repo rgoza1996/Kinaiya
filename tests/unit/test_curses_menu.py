@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import curses
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from services.distribution.curses_menu import (
+curses = pytest.importorskip("curses")
+
+from services.distribution.curses_menu import (  # noqa: E402
     MenuCancelled,
     MenuGoBack,
     MenuItem,
@@ -20,7 +21,7 @@ from services.distribution.curses_menu import (
     is_curses_available,
     sanitize_pasted_input,
 )
-from services.distribution.installation import InstallError
+from services.distribution.installation import InstallError  # noqa: E402
 
 
 class _FakeTTY:

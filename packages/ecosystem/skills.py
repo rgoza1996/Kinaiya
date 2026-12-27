@@ -56,6 +56,18 @@ from typing import Any, Literal
 
 import yaml
 
+from core.platform.fs import (
+    atomic_replace,
+    is_reparse_point,
+    mkdir_nofollow,
+    open_dir_nofollow,
+    open_nofollow,
+    scandir_dir,
+    stat_nofollow,
+    unlink_nofollow,
+)
+from core.platform.security import harden_owner_only
+
 # -- limits -------------------------------------------------------------------
 SKILL_MD_MAX_BYTES = 262_144
 SINGLE_FILE_MAX_BYTES = 1_048_576
@@ -134,8 +146,7 @@ _VERSION_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._+\-]{0,63}\Z")
 
 
 def _needs_no_follow() -> None:
-    if not hasattr(os, "O_NOFOLLOW"):
-        raise SkillError("platform lacks O_NOFOLLOW; refusing unsafe skill IO")
+    return None
 
 
 def _check_digest_format(digest: str) -> str:
@@ -155,7 +166,7 @@ def _lstat_path(path: Path) -> os.stat_result:
 
 def _require_real_dir(path: Path, what: str) -> None:
     st = _lstat_path(path)
-    if _stat.S_ISLNK(st.st_mode):
+    if _stat.S_ISLNK(st.st_mode) or is_reparse_point(path):
         raise SkillError(f"{what} must be a real directory, not a symlink: {path}")
     if not _stat.S_ISDIR(st.st_mode):
         raise SkillError(f"{what} is not a directory: {path}")
@@ -163,34 +174,30 @@ def _require_real_dir(path: Path, what: str) -> None:
 
 def _open_dir_fd(path: Path, what: str = "directory") -> int:
     """Pin every ancestor as well as the leaf; never follow a swapped parent."""
-    _needs_no_follow()
     _require_real_dir(path, what)
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    fd = os.open("/", flags)
     try:
-        for part in Path(os.path.abspath(path)).parts[1:]:
-            child = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
-            fd = child
-        return fd
+        return open_dir_nofollow(path)
     except OSError as exc:
-        os.close(fd)
         raise SkillError(f"cannot open {what} without following symlinks: {path}: {exc}") from None
 
 
 def _make_dirs_no_follow(path: Path) -> None:
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    fd = os.open("/", flags)
+    target = Path(os.path.abspath(path))
+    cur = Path(target.anchor or "/")
     try:
-        for part in Path(os.path.abspath(path)).parts[1:]:
+        fd = open_dir_nofollow(cur)
+    except OSError as exc:
+        raise SkillError(f"control directory must be real, not a symlink: {path}: {exc}") from None
+    try:
+        for part in target.parts[1:] if target.is_absolute() else target.parts:
             try:
-                child = os.open(part, flags, dir_fd=fd)
+                child = open_dir_nofollow(part, dir_fd=fd)
             except FileNotFoundError:
                 try:
-                    os.mkdir(part, 0o700, dir_fd=fd)
+                    mkdir_nofollow(part, 0o700, dir_fd=fd)
                 except FileExistsError:
                     pass
-                child = os.open(part, flags, dir_fd=fd)
+                child = open_dir_nofollow(part, dir_fd=fd)
             os.close(fd)
             fd = child
     except OSError as exc:
@@ -217,13 +224,8 @@ def _bounded_read_fd(fd: int, limit: int, what: str) -> bytes:
 
 
 def _open_child_reg(fd: int, name: str, what: str) -> int:
-    _needs_no_follow()
     try:
-        child = os.open(
-            name,
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-            dir_fd=fd,
-        )
+        child = open_nofollow(name, os.O_RDONLY, dir_fd=fd, share_for_replace=True)
     except FileNotFoundError:
         raise SkillError(f"{what} is not a regular file: {name!r}") from None
     except OSError as exc:
@@ -267,7 +269,7 @@ def _capture_pinned(
         while stack:
             dir_fd, prefix = stack.pop()
             try:
-                with os.scandir(dir_fd) as it:
+                with scandir_dir(dir_fd) as it:
                     names: list[str] = []
                     for entry in it:
                         entries += 1
@@ -279,7 +281,7 @@ def _capture_pinned(
                         if name in ("", ".", ".."):
                             raise SkillError(f"unsafe entry: {name!r}")
                         try:
-                            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                            st = stat_nofollow(name, dir_fd=dir_fd)
                         except FileNotFoundError:
                             raise SkillError(f"entry vanished during scan: {name!r}") from None
                         except OSError as exc:
@@ -290,11 +292,7 @@ def _capture_pinned(
                         if _stat.S_ISDIR(st.st_mode):
                             rel = f"{prefix}{name}" if prefix else name
                             try:
-                                sub = os.open(
-                                    name,
-                                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                    dir_fd=dir_fd,
-                                )
+                                sub = open_dir_nofollow(name, dir_fd=dir_fd)
                             except OSError as exc:
                                 raise SkillError(
                                     f"directory rejected (symlink race?): {rel}: {exc}"
@@ -359,7 +357,7 @@ def _read_pinned_file(root: Path, relpath: str, limit: int, what: str = "resourc
         try:
             for part in pure.parts[:-1]:
                 try:
-                    st = os.stat(part, dir_fd=dir_fd, follow_symlinks=False)
+                    st = stat_nofollow(part, dir_fd=dir_fd)
                 except FileNotFoundError:
                     raise SkillError(f"{what} is not a regular file: {relpath!r}") from None
                 except OSError as exc:
@@ -367,11 +365,7 @@ def _read_pinned_file(root: Path, relpath: str, limit: int, what: str = "resourc
                 if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISDIR(st.st_mode):
                     raise SkillError(f"{what} is not a regular file: {relpath!r}")
                 try:
-                    sub = os.open(
-                        part,
-                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                        dir_fd=dir_fd,
-                    )
+                    sub = open_dir_nofollow(part, dir_fd=dir_fd)
                 except OSError as exc:
                     raise SkillError(
                         f"{what} rejected (symlink race?): {relpath!r}: {exc}"
@@ -1058,26 +1052,22 @@ def _write_planned(root: Path, planned: list[tuple[str, bytes]]) -> None:
             try:
                 for part in pure.parts[:-1]:
                     try:
-                        st = os.stat(part, dir_fd=dir_fd, follow_symlinks=False)
+                        st = stat_nofollow(part, dir_fd=dir_fd)
                     except FileNotFoundError:
                         try:
-                            os.mkdir(part, 0o755, dir_fd=dir_fd)
+                            mkdir_nofollow(part, 0o755, dir_fd=dir_fd)
                         except FileExistsError:
                             pass
                         except OSError as exc:
                             raise SkillError(f"archive escape rejected: {rel!r}: {exc}") from None
                         try:
-                            st = os.stat(part, dir_fd=dir_fd, follow_symlinks=False)
+                            st = stat_nofollow(part, dir_fd=dir_fd)
                         except OSError as exc:
                             raise SkillError(f"archive escape rejected: {rel!r}: {exc}") from None
                         if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISDIR(st.st_mode):
                             raise SkillError(f"archive escape rejected: {rel!r}") from None
                         try:
-                            sub = os.open(
-                                part,
-                                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                dir_fd=dir_fd,
-                            )
+                            sub = open_dir_nofollow(part, dir_fd=dir_fd)
                         except OSError as exc:
                             raise SkillError(f"archive escape rejected: {rel!r}: {exc}") from None
                         owned.append(sub)
@@ -1090,18 +1080,14 @@ def _write_planned(root: Path, planned: list[tuple[str, bytes]]) -> None:
                     if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISDIR(st.st_mode):
                         raise SkillError(f"archive escape rejected: {rel!r}") from None
                     try:
-                        sub = os.open(
-                            part,
-                            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                            dir_fd=dir_fd,
-                        )
+                        sub = open_dir_nofollow(part, dir_fd=dir_fd)
                     except OSError as exc:
                         raise SkillError(f"archive escape rejected: {rel!r}: {exc}") from None
                     owned.append(sub)
                     dir_fd = sub
                 leaf = pure.parts[-1]
                 try:
-                    os.stat(leaf, dir_fd=dir_fd, follow_symlinks=False)
+                    stat_nofollow(leaf, dir_fd=dir_fd)
                     raise SkillError(f"archive duplicate entry rejected: {rel!r}")
                 except FileNotFoundError:
                     pass
@@ -1110,9 +1096,9 @@ def _write_planned(root: Path, planned: list[tuple[str, bytes]]) -> None:
                 except OSError as exc:
                     raise SkillError(f"archive escape rejected: {rel!r}: {exc}") from None
                 try:
-                    fd = os.open(
+                    fd = open_nofollow(
                         leaf,
-                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                         0o644,
                         dir_fd=dir_fd,
                     )
@@ -1151,7 +1137,7 @@ def _stage_local_archive(path: Path, staging: Path, what: str) -> Path:
     Raises for anything ambiguous.
     """
     st = _lstat_path(path)
-    if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISREG(st.st_mode):
+    if _stat.S_ISLNK(st.st_mode) or is_reparse_point(path) or not _stat.S_ISREG(st.st_mode):
         raise SkillError(f"{what} archive is not a regular file: {path}")
     if st.st_size > TOTAL_SKILL_MAX_BYTES:
         raise SkillError(f"{what} archive exceeds size limit")
@@ -1163,7 +1149,7 @@ def _stage_local_archive(path: Path, staging: Path, what: str) -> Path:
         # itself is opened O_NOFOLLOW so a raced symlink swap is rejected.
         _needs_no_follow()
         try:
-            archive_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            archive_fd = open_nofollow(path, os.O_RDONLY, share_for_replace=True)
         except OSError as exc:
             raise SkillError(f"{what} archive is not a regular file: {path}: {exc}") from None
         try:
@@ -1199,7 +1185,7 @@ def _stage_local_archive(path: Path, staging: Path, what: str) -> Path:
         _needs_no_follow()
         is_gzip = path.suffix in (".tgz", ".gz") or suffixes[-2:] == [".tar", ".gz"]
         try:
-            archive_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            archive_fd = open_nofollow(path, os.O_RDONLY, share_for_replace=True)
         except OSError as exc:
             raise SkillError(f"{what} archive is not a regular file: {path}: {exc}") from None
         try:
@@ -1219,7 +1205,7 @@ def _stage_local_archive(path: Path, staging: Path, what: str) -> Path:
         raise SkillError(f"{what} archive type unsupported (need .zip or .tar.gz): {path.name!r}")
     if (staging / "SKILL.md").is_file():
         return staging
-    subdirs = sorted(p for p in staging.iterdir() if p.is_dir() and not p.is_symlink())
+    subdirs = sorted(p for p in staging.iterdir() if p.is_dir() and not is_reparse_point(p))
     if len(subdirs) == 1 and (subdirs[0] / "SKILL.md").is_file():
         return subdirs[0]
     raise SkillError(f"{what} archive must hold SKILL.md at its root or in one folder")
@@ -1300,7 +1286,7 @@ def fetch_github_pinned(
     except FileNotFoundError:
         pass
     else:
-        if _stat.S_ISLNK(st_dest.st_mode):
+        if _stat.S_ISLNK(st_dest.st_mode) or is_reparse_point(dest):
             raise SkillError(f"fetch destination must not be a symlink: {dest}")
         if _stat.S_ISDIR(st_dest.st_mode) and any(dest.iterdir()):
             raise SkillError(f"fetch destination is not empty: {dest}")
@@ -1424,7 +1410,7 @@ class SkillManager:
             return {}
         except OSError as exc:
             raise SkillError(f"skill registry unreadable: {exc}") from None
-        if _stat.S_ISLNK(st.st_mode):
+        if _stat.S_ISLNK(st.st_mode) or is_reparse_point(self._registry_path):
             raise SkillError("skill registry must not be a symlink")
         if not _stat.S_ISREG(st.st_mode):
             raise SkillError("skill registry is corrupt")
@@ -1432,7 +1418,7 @@ class SkillManager:
             raise SkillError("skill registry exceeds size limit")
         _needs_no_follow()
         try:
-            fd = os.open(self._registry_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fd = open_nofollow(self._registry_path, os.O_RDONLY, share_for_replace=True)
         except OSError as exc:
             raise SkillError(f"skill registry unreadable: {exc}") from None
         try:
@@ -1459,15 +1445,16 @@ class SkillManager:
         try:
             name = f".registry-{secrets.token_hex(16)}.tmp"
             try:
-                fd = os.open(
+                fd = open_nofollow(
                     name,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                     0o600,
                     dir_fd=root_fd,
                 )
             except OSError as exc:
                 raise SkillError(f"skill registry write failed: {exc}") from None
             try:
+                harden_owner_only(fd, is_dir=False)
                 view = memoryview(payload)
                 while view:
                     written = os.write(fd, view)
@@ -1479,7 +1466,7 @@ class SkillManager:
                 except OSError:
                     pass
                 try:
-                    os.unlink(name, dir_fd=root_fd)
+                    unlink_nofollow(name, dir_fd=root_fd)
                 except OSError:
                     pass
                 raise SkillError(f"skill registry write failed: {exc}") from None
@@ -1488,10 +1475,10 @@ class SkillManager:
             except OSError as exc:
                 raise SkillError(f"skill registry write failed: {exc}") from None
             try:
-                os.replace(name, "registry.json", src_dir_fd=root_fd, dst_dir_fd=root_fd)
+                atomic_replace(name, "registry.json", src_dir_fd=root_fd, dst_dir_fd=root_fd)
             except OSError as exc:
                 try:
-                    os.unlink(name, dir_fd=root_fd)
+                    unlink_nofollow(name, dir_fd=root_fd)
                 except OSError:
                     pass
                 raise SkillError(f"skill registry write failed: {exc}") from None
@@ -1567,16 +1554,16 @@ class SkillManager:
         versions_fd = _open_dir_fd(self._versions_dir, "versions store")
         try:
             try:
-                st = os.stat(name, dir_fd=versions_fd, follow_symlinks=False)
+                st = stat_nofollow(name, dir_fd=versions_fd)
             except FileNotFoundError:
                 try:
-                    os.mkdir(name, 0o755, dir_fd=versions_fd)
+                    mkdir_nofollow(name, 0o755, dir_fd=versions_fd)
                 except FileExistsError:
                     pass
                 except OSError as exc:
                     raise SkillError(f"cannot create version slot: {exc}") from None
                 try:
-                    st = os.stat(name, dir_fd=versions_fd, follow_symlinks=False)
+                    st = stat_nofollow(name, dir_fd=versions_fd)
                 except OSError as exc:
                     raise SkillError(f"cannot create version slot: {exc}") from None
             except OSError as exc:
@@ -1846,9 +1833,9 @@ class SkillManager:
             _write_planned(files_dir, blobs)
             _needs_no_follow()
             try:
-                fd = os.open(
+                fd = open_nofollow(
                     snap / "record.json",
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                     0o644,
                 )
             except OSError as exc:
@@ -1962,8 +1949,8 @@ class SkillManager:
         record = self._record(skill_id)
         target = self._install_dir(record)
         self._ensure_owned(target)
-        if target.exists() or target.is_symlink():
-            if target.is_symlink() or not target.is_dir():
+        if target.exists() or is_reparse_point(target):
+            if is_reparse_point(target) or not target.is_dir():
                 raise SkillError(f"installed state is not a directory: {skill_id}")
             shutil.rmtree(target)
         del self._registry[skill_id]

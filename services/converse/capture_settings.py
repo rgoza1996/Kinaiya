@@ -8,9 +8,10 @@ import os
 import re
 import secrets
 import sqlite3
-import stat
 from pathlib import Path
 
+from core.platform.fs import file_identity, open_nofollow
+from core.platform.security import verify_owner_only
 from packages.contracts.capture_modes import (
     CAPTURE_MODES,
     MAX_CAPTURE_MODE_CHANGES,
@@ -82,16 +83,19 @@ def _decode(raw):
 
 
 def _identity(path, fd):
-    original, actual = os.fstat(fd), path.stat(follow_symlinks=False)
-    if (
-        (original.st_dev, original.st_ino) != (actual.st_dev, actual.st_ino)
-        or not stat.S_ISREG(actual.st_mode)
-        or actual.st_uid != os.geteuid()
-        or actual.st_nlink != 1
-        or actual.st_mode & 0o077
-        or actual.st_size > _MAX_FILE_BYTES
-    ):
-        raise CaptureModeUnavailable
+    try:
+        verify_owner_only(fd, is_dir=False, label=str(path))
+        st = os.fstat(fd)
+        if st.st_size > _MAX_FILE_BYTES:
+            raise CaptureModeUnavailable
+        check_fd = open_nofollow(path, os.O_RDONLY, share_for_replace=True)
+        try:
+            if file_identity(check_fd) != file_identity(fd):
+                raise CaptureModeUnavailable
+        finally:
+            os.close(check_fd)
+    except (OSError, ValueError):
+        raise CaptureModeUnavailable from None
 
 
 def _schema(db):
@@ -224,7 +228,7 @@ class CaptureModeSettings:
         self.db = None
         try:
             self.db, created = _storage(self.path, workspace, report_created=True)
-            self._fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            self._fd = open_nofollow(self.path, os.O_RDONLY, share_for_replace=True)
             _identity(self.path, self._fd)
             self.db.execute("PRAGMA busy_timeout=500")
             self.db.execute("PRAGMA synchronous=FULL")

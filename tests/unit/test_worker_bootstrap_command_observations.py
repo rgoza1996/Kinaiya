@@ -7,12 +7,19 @@ uses original native Manager processes. No test assumes a new private capture AP
 import asyncio
 import contextvars
 import errno
+import sys
 import threading
 from collections import Counter
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
 import pytest
+
+if sys.platform == "win32":
+    pytest.skip(
+        "Linux /proc/pid/cmdline & pidfd bootstrap diagnostic mocks",
+        allow_module_level=True,
+    )
 
 from packages.resources import processes
 

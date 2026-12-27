@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes.util
 import json
 import os
+import platform
 import re
 import shutil
 import socket
@@ -21,15 +22,21 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from core.platform.fs import is_reparse_point
+from core.platform.security import SecurityBoundaryError, verify_owner_only
 from services.common.topology import SubsystemTopology
 from services.distribution.installation import (
+    CURRENT_POINTER_FILENAME,
     MIN_BUBBLEWRAP_VERSION,
     MIN_LIBSECCOMP_VERSION,
     SUPPORTED_ROLE_ADAPTERS,
+    WINDOWS_BUILD_MIN,
     InstallError,
     Layout,
+    _is_windowsapps_python,
     _parse_version_tuple,
     _venv_available,
+    active_generation_dir,
     dependency_install_command,
     generation_receipt,
     installed_package_version,
@@ -105,11 +112,11 @@ def _redact_url(raw_url: Any) -> tuple[str | None, bool, bool, bool]:
 
 
 def _read_json_object_readonly(path: Path) -> tuple[dict[str, Any] | None, str | None]:
-    """Read a non-secret JSON metadata file without following symlinks."""
+    """Read a non-secret JSON metadata file without following symlinks/reparse points."""
     try:
         if not os.path.lexists(path):
             return None, "missing"
-        if path.is_symlink():
+        if is_reparse_point(path):
             return None, "symlink_refused"
         if not path.is_file():
             return None, "not_regular_file"
@@ -134,7 +141,7 @@ def _read_json_object_readonly(path: Path) -> tuple[dict[str, Any] | None, str |
 
 def _check_managed_install(layout: Layout) -> dict[str, Any]:
     install_root = layout.install
-    if os.path.lexists(install_root) and install_root.is_symlink():
+    if os.path.lexists(install_root) and is_reparse_point(install_root):
         return {
             "status": "fail",
             "summary": _bound_str(f"Managed install root is a symlink alias: {install_root}"),
@@ -148,10 +155,11 @@ def _check_managed_install(layout: Layout) -> dict[str, Any]:
             "current_target": None,
         }
 
+    is_win = sys.platform == "win32"
     state_path = install_root / "state.json"
     layout_path = install_root / "layout.json"
     pending_path = install_root / "pending.json"
-    current_link = install_root / "current"
+    current_pointer = install_root / (CURRENT_POINTER_FILENAME if is_win else "current")
     generations_dir = install_root / "generations"
     root_manifest_path = install_root / "release-manifest.json"
     root_identity_path = install_root / "release-identity.json"
@@ -162,7 +170,7 @@ def _check_managed_install(layout: Layout) -> dict[str, Any]:
             state_path,
             layout_path,
             pending_path,
-            current_link,
+            current_pointer,
             generations_dir,
             root_manifest_path,
             root_identity_path,
@@ -291,10 +299,26 @@ def _check_managed_install(layout: Layout) -> dict[str, Any]:
                 "current_target": None,
             }
 
-    if not os.path.lexists(current_link) or not current_link.is_symlink():
+    try:
+        active_gen = active_generation_dir(layout)
+    except InstallError as exc:
         return {
             "status": "fail",
-            "summary": "Missing or non-symlink `current` pointer in managed installation.",
+            "summary": _bound_str(f"Invalid `current` pointer in managed installation: {exc}"),
+            "remediation": "Run `kinaiya recover` or `kinaiya rollback` to restore the active generation.",
+            "next_step": "kinaiya recover",
+            "managed": False,
+            "channel": None,
+            "version": None,
+            "source_sha": None,
+            "build_number": None,
+            "current_target": None,
+        }
+
+    if active_gen is None:
+        return {
+            "status": "fail",
+            "summary": "Missing `current` pointer in managed installation.",
             "remediation": "Run `kinaiya recover` or `kinaiya rollback` to restore the active generation.",
             "next_step": "kinaiya recover",
             "managed": False,
@@ -306,12 +330,12 @@ def _check_managed_install(layout: Layout) -> dict[str, Any]:
         }
 
     try:
-        resolved_current = current_link.resolve(strict=True)
+        resolved_current = active_gen.resolve(strict=True)
         resolved_install = install_root.resolve(strict=True)
     except OSError:
         return {
             "status": "fail",
-            "summary": "Broken `current` symlink in managed installation.",
+            "summary": "Broken `current` pointer in managed installation.",
             "remediation": "Run `kinaiya recover` or `kinaiya rollback` to switch to an intact generation.",
             "next_step": "kinaiya recover",
             "managed": False,
@@ -325,7 +349,7 @@ def _check_managed_install(layout: Layout) -> dict[str, Any]:
     if not resolved_current.is_dir() or not resolved_current.is_relative_to(resolved_install):
         return {
             "status": "fail",
-            "summary": "Active `current` symlink points outside managed installation directory.",
+            "summary": "Active `current` pointer targets outside managed installation directory.",
             "remediation": "Run `kinaiya recover` or `kinaiya install` to restore a valid generation.",
             "next_step": "kinaiya recover",
             "managed": False,
@@ -508,6 +532,88 @@ def _check_managed_install(layout: Layout) -> dict[str, Any]:
 def _check_sandbox_isolation(*, runner: Any = subprocess.run) -> dict[str, Any]:
     py_major, py_minor = sys.version_info[:2]
     py_version = f"{py_major}.{py_minor}.{sys.version_info[2]}"
+    if getattr(sys, "platform", "") == "win32":
+        py_bin = sys.executable
+        py_supported = (3, 11) <= (py_major, py_minor) <= (3, 14) and bool(py_bin)
+        venv_ok = _venv_available()
+        missing_prereqs: list[str] = []
+        blockers: list[str] = []
+        remediations: list[str] = []
+
+        if not py_supported:
+            missing_prereqs.append("python (3.11-3.14)")
+            blockers.append(
+                f"Python {py_major}.{py_minor} is unsupported (require Python 3.11-3.14)."
+            )
+            remediations.append("Install official Python 3.11-3.14 x64 from python.org.")
+        if py_bin and _is_windowsapps_python(py_bin):
+            missing_prereqs.append("non-WindowsApps python")
+            blockers.append("WindowsApps Python alias stub is unsupported.")
+            remediations.append("Install official Python 3.11-3.14 x64 outside WindowsApps.")
+        if not venv_ok:
+            venv_pkg = f"python{py_major}.{py_minor}-venv"
+            missing_prereqs.append(venv_pkg)
+            blockers.append("Python venv/ensurepip module is missing.")
+            remediations.append("Reinstall Python with pip and venv support enabled.")
+        if hasattr(sys, "getwindowsversion") and sys.getwindowsversion().build < WINDOWS_BUILD_MIN:
+            blockers.append(
+                f"Windows build {sys.getwindowsversion().build} is out of date (require Windows 11 >= {WINDOWS_BUILD_MIN})."
+            )
+            remediations.append("Upgrade to Windows 11 x64 (build >= 22000).")
+        if platform.machine().lower() not in {"amd64", "x86_64"}:
+            blockers.append(
+                f"Unsupported architecture {platform.machine()} (require x86_64/AMD64)."
+            )
+
+        win32_probe_status = "skipped"
+        if not blockers and py_bin:
+            try:
+                probe = runner(
+                    [py_bin, "-m", "core.platform.win32_sandbox", "--preflight-probe"],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if getattr(probe, "returncode", 1) == 0:
+                    win32_probe_status = "pass"
+                else:
+                    win32_probe_status = "fail"
+                    blockers.append("Win32 AppContainer/LPAC sandbox preflight probe was denied.")
+                    remediations.append(
+                        "Ensure AppContainer profile creation is permitted for this standard user account; never disable isolation."
+                    )
+            except (OSError, subprocess.SubprocessError) as exc:
+                win32_probe_status = "fail"
+                blockers.append(f"Win32 sandbox probe failed ({type(exc).__name__}).")
+                remediations.append(
+                    "Verify core.platform.win32_sandbox and Windows 11 AppContainer support."
+                )
+
+        if blockers:
+            return {
+                "status": "fail",
+                "summary": _bound_str(blockers[0]),
+                "remediation": _bound_str(" ".join(remediations)),
+                "next_step": "kinaiya doctor",
+                "python_version": py_version,
+                "python_supported": py_supported,
+                "sandbox_probe": win32_probe_status,
+                "missing_prerequisites": missing_prereqs,
+                "blockers": [_bound_str(item) for item in blockers],
+            }
+
+        return {
+            "status": "pass",
+            "summary": "Host prerequisites (Windows 11, Python 3.11-3.14, Win32 AppContainer/LPAC probe) passed.",
+            "remediation": None,
+            "next_step": None,
+            "python_version": py_version,
+            "python_supported": True,
+            "sandbox_probe": "pass",
+            "missing_prerequisites": [],
+            "blockers": [],
+        }
+
     py_bin = shutil.which("python3") or sys.executable
     py_supported = (3, 11) <= (py_major, py_minor) <= (3, 14) and bool(py_bin)
     venv_ok = _venv_available()
@@ -795,7 +901,7 @@ def _check_layout_and_config(layout: Layout) -> tuple[dict[str, Any], dict[str, 
 
 
 def _inspect_private_file(path: Path) -> dict[str, Any]:
-    """Inspect only file metadata (lstat/stat); never open or read secret contents."""
+    """Inspect only file metadata (lstat/stat/ACL); never open or read secret contents."""
     if not os.path.lexists(path):
         return {
             "path": str(path),
@@ -804,7 +910,7 @@ def _inspect_private_file(path: Path) -> dict[str, Any]:
             "mode": None,
             "status": "missing",
         }
-    is_link = path.is_symlink()
+    is_link = is_reparse_point(path)
     if is_link:
         return {
             "path": str(path),
@@ -830,6 +936,24 @@ def _inspect_private_file(path: Path) -> dict[str, Any]:
             "is_symlink": False,
             "mode": None,
             "status": "fail",
+        }
+    if sys.platform == "win32":
+        try:
+            verify_owner_only(path, is_dir=False, label=str(path))
+        except (SecurityBoundaryError, OSError):
+            return {
+                "path": str(path),
+                "exists": True,
+                "is_symlink": False,
+                "mode": "insecure_acl",
+                "status": "fail",
+            }
+        return {
+            "path": str(path),
+            "exists": True,
+            "is_symlink": False,
+            "mode": "owner_only_acl",
+            "status": "pass",
         }
     imode = stat.S_IMODE(st.st_mode)
     mode_str = f"{imode:04o}"

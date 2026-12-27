@@ -4,7 +4,7 @@ import hashlib
 import json
 import os
 import re
-import resource
+import shutil
 import struct
 import subprocess
 import sys
@@ -27,18 +27,41 @@ def png(width, height, rgba):
 
 
 def run():
-    os.umask(0o077)
-    resource.setrlimit(resource.RLIMIT_AS, (1536 * 1024 * 1024,) * 2)
-    resource.setrlimit(resource.RLIMIT_CPU, (210, 215))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (32 * 1024 * 1024,) * 2)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    sys.path.insert(0, "/parser")
+    if sys.platform != "win32":
+        import resource
+
+        os.umask(0o077)
+        resource.setrlimit(resource.RLIMIT_AS, (1536 * 1024 * 1024,) * 2)
+        resource.setrlimit(resource.RLIMIT_CPU, (210, 215))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (32 * 1024 * 1024,) * 2)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    parser_dir = sys.argv[1] if len(sys.argv) > 1 else "/parser"
+    sys.path.insert(0, parser_dir)
     from meta_sam_parser import (
         CompletedOutcome,
         SegmentationMaskRecord,
         decode_mask_to_raster,
         video_segmentation_format,
+    )
+
+    ffprobe_bin = (
+        (
+            sys.argv[2]
+            if len(sys.argv) > 2 and sys.argv[2]
+            else (shutil.which("ffprobe") or "ffprobe.exe")
+        )
+        if sys.platform == "win32"
+        else "/usr/bin/ffprobe"
+    )
+    ffmpeg_bin = (
+        (
+            sys.argv[3]
+            if len(sys.argv) > 3 and sys.argv[3]
+            else (shutil.which("ffmpeg") or "ffmpeg.exe")
+        )
+        if sys.platform == "win32"
+        else "/usr/bin/ffmpeg"
     )
 
     profile = json.loads(Path("profile.json").read_text())
@@ -47,7 +70,7 @@ def run():
         raise ValueError("Source digest changed")
     probe = subprocess.run(
         [
-            "/usr/bin/ffprobe",
+            ffprobe_bin,
             "-v",
             "error",
             "-select_streams",
@@ -182,7 +205,7 @@ def run():
         Path(f"mask-{frame:06d}.png").write_bytes(encoded)
     subprocess.run(
         [
-            "/usr/bin/ffmpeg",
+            ffmpeg_bin,
             "-nostdin",
             "-v",
             "error",

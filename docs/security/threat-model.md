@@ -19,6 +19,17 @@ no network and no supervisor IPC. Missing isolation fails closed; no subprocess-
 production guarantee. Workspace permissions never grant writes to core or evaluation
 assets. Mounts and symlinks need adversarial tests, not only string path checks.
 
+On **Windows 11 (`Build >= 22000`)**, Linux `mount-ns` and `seccomp-bpf` are **absent**.
+Instead, generated and shell tool execution runs under **AppContainer / Low-Privilege
+AppContainer (LPAC)** capability isolation (zero network capabilities by default),
+assigned **Job Objects** (memory/process limits and kill-on-close tree termination),
+**Process Mitigations** (strict handle checks, image-load restrictions, child-process
+policies), and explicit **`SE_DACL_PROTECTED` owner-only NTFS ACLs** with
+`NtCreateFile` / `FILE_OPEN_REPARSE_POINT` / `FileIdInfo` reparse-point, junction, and
+Alternate Data Stream (ADS) guards. Protected install trees and user credentials are
+never granted `ALL APPLICATION PACKAGES` or AppContainer capability SID access, and any
+missing Win32 sandbox primitive fails closed.
+
 Contributor receives only public source and synthetic fixtures in this development
 run. Provider profiles must explicitly authorize cloud disclosure. No private Korina
 source, user conversations, emails, names, documents or credentials enter prompts.

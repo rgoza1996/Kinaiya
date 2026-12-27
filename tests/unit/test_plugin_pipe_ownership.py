@@ -10,8 +10,13 @@ import threading
 
 import pytest
 
-from core.plugins import sandbox
-from core.plugins.errors import PluginCandidateFailure
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX process-group/waitpid pipe ownership tests; see test_win32_sandbox.py for Windows",
+)
+
+from core.plugins import sandbox  # noqa: E402
+from core.plugins.errors import PluginCandidateFailure  # noqa: E402
 
 
 @pytest.fixture

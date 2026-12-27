@@ -26,7 +26,7 @@ void main() {
   tearDown(() => messenger.setMockMethodCallHandler(_channel, null));
 
   test('unsupported operating systems retain session storage', () async {
-    if (Platform.isAndroid || Platform.isIOS) return;
+    if (Platform.isAndroid || Platform.isIOS || Platform.isWindows) return;
     final local = storage.createPresentationStorage();
     expect(local.persistent, isFalse);
     await local.write('session only');

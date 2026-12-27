@@ -5,7 +5,6 @@ import copy
 import json
 import math
 import os
-import stat
 from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, contextmanager
@@ -373,20 +372,17 @@ def _gateway_action_object(action):
 
 def _meta_credential():
     """One bounded protected credential reference, never other user state."""
+    from core.platform.fs import open_nofollow
+    from core.platform.security import verify_owner_only
     from packages.providers.whistle_ipc import decode_json
 
     path = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "muse/auth.json"
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        fd = open_nofollow(path, os.O_RDONLY, share_for_replace=True)
         try:
+            verify_owner_only(fd, is_dir=False, label="Meta credential")
             info = os.fstat(fd)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.geteuid()
-                or info.st_nlink != 1
-                or info.st_mode & 0o077
-                or info.st_size > 65536
-            ):
+            if info.st_size > 65536:
                 raise ValueError("Unsafe credential reference")
             profile = decode_json(os.read(fd, 65537), 65536)["providers"]["meta"]
             key = profile.get("api_key") or profile.get("access_token")

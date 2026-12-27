@@ -20,6 +20,10 @@ from typing import Any
 
 from fastapi import Header, HTTPException, Request
 
+from core.platform.fs import atomic_replace, fsync_dir, is_reparse_point, open_nofollow
+from core.platform.locking import lock_fd, unlock_fd
+from core.platform.security import ensure_owner_dir, harden_owner_only, verify_owner_only
+
 DEFAULT_ROLES: tuple[str, ...] = ("owner", "agent", "converse", "decisions", "resources")
 METADATA_KEYS: frozenset[str] = frozenset({"owner_epoch", "rotated_at"})
 MAX_TOKEN_FILE_BYTES = 64 * 1024
@@ -99,7 +103,7 @@ def _extract_metadata(raw: dict[str, Any]) -> tuple[int, str | None]:
 
 def _resolve_store_paths(path: Path) -> tuple[Path, Path]:
     path = Path(path)
-    if os.path.islink(path):
+    if is_reparse_point(path):
         raise PermissionError("Service credential path cannot be a symlink")
     if path.name == "service-tokens.json" or path.suffix == ".json":
         directory = path.parent
@@ -107,34 +111,31 @@ def _resolve_store_paths(path: Path) -> tuple[Path, Path]:
     else:
         directory = path
         tokens_path = directory / "service-tokens.json"
-    if os.path.islink(directory):
+    if is_reparse_point(directory):
         raise PermissionError("Service credential directory cannot be a symlink")
-    if os.path.islink(tokens_path):
+    if is_reparse_point(tokens_path):
         raise PermissionError("Service credential file cannot be a symlink")
     return directory, tokens_path
 
 
 def _check_fd_security(fd: int, *, label: str = "Service credential file") -> os.stat_result:
     st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode):
-        raise PermissionError(f"{label} must be a regular file")
-    if st.st_mode & 0o077 or stat.S_IMODE(st.st_mode) != 0o600:
-        raise PermissionError(f"{label} must have mode 0600")
-    if st.st_nlink != 1:
-        raise PermissionError(f"{label} must not have hard links")
-    if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
-        raise PermissionError(f"{label} must be owned by the current user")
+    if os.name != "nt":
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"{label} must be a regular file")
+        if st.st_mode & 0o077 or stat.S_IMODE(st.st_mode) != 0o600:
+            raise PermissionError(f"{label} must have mode 0600")
+    verify_owner_only(fd, is_dir=False, label=label)
     if st.st_size <= 0 or st.st_size > MAX_TOKEN_FILE_BYTES:
         raise ValueError(f"{label} size is out of bounds")
     return st
 
 
 def _read_validated_tokens(tokens_path: Path) -> TokenStoreDict:
-    if os.path.islink(tokens_path) or os.path.islink(tokens_path.parent):
+    if is_reparse_point(tokens_path) or is_reparse_point(tokens_path.parent):
         raise PermissionError("Service credential file cannot be a symlink")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(tokens_path, flags)
+        fd = open_nofollow(tokens_path, os.O_RDONLY, share_for_replace=True)
     except OSError as exc:
         if exc.errno == getattr(errno, "ELOOP", 40):
             raise PermissionError("Service credential file cannot be a symlink") from None
@@ -169,19 +170,7 @@ def _read_validated_tokens(tokens_path: Path) -> TokenStoreDict:
 
 
 def _fsync_directory(directory: Path) -> None:
-    if os.name == "nt":
-        return
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        dir_fd = os.open(directory, flags)
-    except OSError:
-        return
-    try:
-        os.fsync(dir_fd)
-    except OSError:
-        pass
-    finally:
-        os.close(dir_fd)
+    fsync_dir(directory)
 
 
 def _write_tokens_atomic(
@@ -192,14 +181,13 @@ def _write_tokens_atomic(
     expected_before_replace: tuple[int, int, str] | None = None,
 ) -> None:
     directory = tokens_path.parent
-    if os.path.islink(directory) or os.path.islink(tokens_path):
+    if is_reparse_point(directory) or is_reparse_point(tokens_path):
         raise PermissionError("Service credential path cannot be a symlink")
+    ensure_owner_dir(directory)
     temp_path = directory / f".{tokens_path.name}.tmp.{uuid.uuid4().hex}"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(temp_path, flags, 0o600)
+    fd = open_nofollow(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        if hasattr(os, "fchmod"):
-            os.fchmod(fd, 0o600)
+        harden_owner_only(fd, is_dir=False)
         encoded = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
         written = 0
         while written < len(encoded):
@@ -231,8 +219,7 @@ def _write_tokens_atomic(
                 raise CredentialRotationConflict(
                     "Concurrent modification of service-tokens.json detected before commit"
                 )
-        os.replace(temp_path, tokens_path)
-        _fsync_directory(directory)
+        atomic_replace(temp_path, tokens_path)
     except BaseException:
         temp_path.unlink(missing_ok=True)
         raise
@@ -240,43 +227,52 @@ def _write_tokens_atomic(
 
 @contextmanager
 def _store_lock(directory: Path):
-    if os.path.islink(directory):
+    if is_reparse_point(directory):
         raise PermissionError("Service credential directory cannot be a symlink")
     lock_path = directory / ".service-tokens.lock"
-    if os.path.islink(lock_path):
+    if is_reparse_point(lock_path):
         raise PermissionError("Service credential lock cannot be a symlink")
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    created = False
     try:
-        fd = os.open(lock_path, flags, 0o600)
+        fd = open_nofollow(lock_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        created = True
+    except FileExistsError:
+        fd = open_nofollow(lock_path, os.O_RDWR, 0o600)
     except OSError as exc:
         if exc.errno == getattr(errno, "ELOOP", 40):
             raise PermissionError("Service credential lock cannot be a symlink") from None
         raise
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise PermissionError("Service credential lock must be a regular file")
-        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
-            raise PermissionError("Service credential lock must be owned by current user")
-        if st.st_mode & 0o077:
-            if hasattr(os, "fchmod"):
-                os.fchmod(fd, 0o600)
-            else:
-                os.chmod(lock_path, 0o600)
+        if created:
+            harden_owner_only(fd, is_dir=False)
+        else:
+            try:
+                verify_owner_only(fd, is_dir=False, label="Service credential lock")
+            except PermissionError:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise PermissionError(
+                        "Service credential lock must be a regular file"
+                    ) from None
+                if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+                    raise PermissionError(
+                        "Service credential lock must be owned by current user"
+                    ) from None
+                harden_owner_only(fd, is_dir=False)
+                verify_owner_only(fd, is_dir=False, label="Service credential lock")
         try:
-            if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_fd(fd, exclusive=True, nonblocking=True)
         except OSError:
             raise CredentialRotationConflict(
                 "Another credential operation holds the lock; retry after it finishes"
             ) from None
-        yield
+        try:
+            yield
+        finally:
+            try:
+                unlock_fd(fd)
+            except OSError:
+                pass
     finally:
         os.close(fd)
 
@@ -294,13 +290,13 @@ class ServiceTokenStore:
         self.directory, self.path = _resolve_store_paths(path)
 
     def cleanup_interrupted_staging(self) -> int:
-        if not self.directory.exists() or os.path.islink(self.directory):
+        if not self.directory.exists() or is_reparse_point(self.directory):
             return 0
         removed = 0
         prefix = f".{self.path.name}.tmp."
         for item in list(self.directory.iterdir()):
             if item.name.startswith(prefix):
-                if os.path.islink(item) or item.is_file():
+                if is_reparse_point(item) or item.is_file():
                     item.unlink(missing_ok=True)
                     removed += 1
         return removed
@@ -309,19 +305,23 @@ class ServiceTokenStore:
         return _read_validated_tokens(self.path)
 
     def load_or_create(self) -> TokenStoreDict:
-        if os.path.islink(self.directory):
+        if is_reparse_point(self.directory):
             raise PermissionError("Service credential directory cannot be a symlink")
-        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        ensure_owner_dir(self.directory)
         with _store_lock(self.directory):
             self.cleanup_interrupted_staging()
-            if os.path.islink(self.path):
+            if is_reparse_point(self.path):
                 raise PermissionError("Service credential file cannot be a symlink")
             if not self.path.exists():
                 tokens: dict[str, Any] = {role: secrets.token_urlsafe(36) for role in DEFAULT_ROLES}
                 tokens["owner_epoch"] = 1
                 tokens["rotated_at"] = None
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-                descriptor = os.open(self.path, flags, 0o600)
+                descriptor = open_nofollow(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    harden_owner_only(descriptor, is_dir=False)
+                except BaseException:
+                    os.close(descriptor)
+                    raise
                 with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
                     json.dump(tokens, stream, indent=2, sort_keys=True)
                     stream.write("\n")
@@ -342,7 +342,7 @@ class ServiceTokenStore:
             type(expected_owner_epoch) is not int or expected_owner_epoch < 1
         ):
             raise ValueError("expected_owner_epoch must be a positive integer")
-        if os.path.islink(self.directory) or os.path.islink(self.path):
+        if is_reparse_point(self.directory) or is_reparse_point(self.path):
             raise PermissionError("Service credential path cannot be a symlink")
         if not self.directory.exists() or not os.path.lexists(self.path):
             raise CredentialRotationError(

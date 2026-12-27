@@ -34,6 +34,7 @@ import select
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -58,6 +59,10 @@ class SandboxLimits:
 
 def find_system_python() -> str | None:
     """First usable *system* interpreter; never a venv that sees the repo."""
+    if sys.platform == "win32":
+        from core.platform import win32_sandbox
+
+        return win32_sandbox.find_system_python()
     for candidate in SYSTEM_PYTHONS:
         if not (os.path.isfile(candidate) and os.access(candidate, os.X_OK)):
             continue
@@ -69,6 +74,15 @@ def find_system_python() -> str | None:
 
 def check_available() -> None:
     """Raise SandboxUnavailable unless isolation can be established."""
+    if sys.platform == "win32":
+        from core.platform import win32_sandbox
+
+        ok, reason = win32_sandbox.is_available()
+        if not ok:
+            raise SandboxUnavailable(f"Win32 sandbox unavailable: {reason}")
+        if not RUNNER_FILE.is_file():
+            raise SandboxUnavailable("trusted runner file missing")
+        return
     if not (os.path.isfile(BWRAP_BIN) and os.access(BWRAP_BIN, os.X_OK)):
         raise SandboxUnavailable("bubblewrap not installed at /usr/bin/bwrap")
     if shutil.which("bwrap") is None:
@@ -256,34 +270,63 @@ def run_selector(
         tempfile.TemporaryDirectory(prefix="hx-cand-") as cand_d,
         tempfile.TemporaryDirectory(prefix="hx-in-") as in_d,
         tempfile.TemporaryDirectory(prefix="hx-run-") as run_d,
+        tempfile.TemporaryDirectory(prefix="hx-work-") as work_d,
     ):
         Path(cand_d, "source.py").write_bytes(Path(source_path).read_bytes())
         Path(in_d, "payload.json").write_bytes(raw)
         prepare_runner_dir(run_d)
-        argv = build_bwrap_argv(python, cand_d, run_d, in_d) + [
-            str(limits.cpu_s),
-            str(limits.memory_mb),
-            str(limits.nproc),
-        ]
-        try:
-            proc = subprocess.Popen(
-                argv,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
+        if sys.platform == "win32":
+            from core.platform import win32_sandbox
+
+            argv = [
+                python,
+                str(Path(run_d) / "_runner.py"),
+                str(Path(in_d) / "payload.json"),
+                str(Path(cand_d) / "source.py"),
+                str(limits.cpu_s),
+                str(limits.memory_mb),
+                str(limits.nproc),
+            ]
+            try:
+                returncode, out, err = win32_sandbox.run_pure_sandbox(
+                    argv,
+                    work_dir=Path(work_d),
+                    ro_dirs=(Path(cand_d), Path(in_d), Path(run_d)),
+                    memory_mb=limits.memory_mb,
+                    cpu_s=limits.cpu_s,
+                    wall_timeout_s=limits.wall_timeout_s,
+                    output_bytes=limits.output_bytes,
+                )
+            except win32_sandbox.SandboxUnavailableError as exc:
+                raise SandboxUnavailable(f"failed to launch isolation: {exc}") from exc
+            except win32_sandbox.SandboxExecutionError as exc:
+                raise CandidateFailure(str(exc)) from exc
+        else:
+            argv = build_bwrap_argv(python, cand_d, run_d, in_d) + [
+                str(limits.cpu_s),
+                str(limits.memory_mb),
+                str(limits.nproc),
+            ]
+            try:
+                proc = subprocess.Popen(
+                    argv,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+            except FileNotFoundError as exc:
+                raise SandboxUnavailable(f"failed to launch isolation: {exc}") from exc
+            out, err = _communicate_bounded(
+                proc, limit_bytes=limits.output_bytes, timeout_s=limits.wall_timeout_s
             )
-        except FileNotFoundError as exc:
-            raise SandboxUnavailable(f"failed to launch isolation: {exc}") from exc
-        out, err = _communicate_bounded(
-            proc, limit_bytes=limits.output_bytes, timeout_s=limits.wall_timeout_s
-        )
-        if proc.returncode != 0:
+            returncode = proc.returncode
+        if returncode != 0:
             stderr = err.decode("utf-8", "replace")[-2000:]
-            if proc.returncode == 2 or "hx-limits-unavailable" in stderr:
+            if returncode == 2 or "hx-limits-unavailable" in stderr:
                 raise SandboxUnavailable(f"resource limits unavailable: {stderr}")
             if "bwrap:" in stderr:
                 raise SandboxUnavailable(f"isolation setup failed: {stderr}")
-            raise CandidateFailure(f"isolated runner exited {proc.returncode}: {stderr}")
+            raise CandidateFailure(f"isolated runner exited {returncode}: {stderr}")
         try:
             doc = json.loads(out.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:

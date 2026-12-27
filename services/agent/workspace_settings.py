@@ -10,7 +10,6 @@ synchronous prepared-context installer through ``bind``.
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import inspect
 import json
 import os
@@ -18,9 +17,19 @@ import re
 import secrets
 import sqlite3
 import stat
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from core.platform.fs import (
+    IS_WINDOWS,
+    file_identity,
+    has_reparse_point_ancestor,
+    is_reparse_point,
+    open_dir_nofollow,
+    stat_nofollow,
+)
+from core.platform.storage import acquire_sqlite_owner_lock, release_sqlite_owner_lock
 from packages.contracts.workspace_settings import (
     MAX_PATH_BYTES,
     MAX_READONLY_PATHS,
@@ -118,10 +127,26 @@ def _hex(value, width):
 
 def _canonical(path):
     value = Path(os.path.abspath(path))
-    WorkspaceSelection(root=str(value), readonly_paths=[])
-    if str(path) != str(value) or value.resolve() != value:
+    WorkspaceSelection(root=value.as_posix() if IS_WINDOWS else str(value), readonly_paths=[])
+    if IS_WINDOWS:
+        if (
+            is_reparse_point(value)
+            or has_reparse_point_ancestor(value)
+            or str(path) not in (str(value), value.as_posix())
+            or value.resolve() != value
+        ):
+            raise ValueError("Workspace paths must not use aliases")
+    elif str(path) != str(value) or value.resolve() != value:
         raise ValueError("Workspace paths must not use aliases")
     return value
+
+
+def _root_identity_digest(path: Path, fd: int) -> str:
+    if IS_WINDOWS:
+        vol, fid = file_identity(fd)
+        return _digest({"root": str(path), "volume": vol, "file_id": fid.hex()})
+    opened = os.fstat(fd)
+    return _digest({"root": str(path), "device": opened.st_dev, "inode": opened.st_ino})
 
 
 @dataclass(frozen=True)
@@ -142,7 +167,16 @@ class WorkspaceContext:
     def current(self):
         try:
             path = _canonical(self.root)
-            current, opened = path.stat(follow_symlinks=False), os.fstat(self.root_fd)
+            if IS_WINDOWS:
+                cur_fd = open_dir_nofollow(path)
+                try:
+                    return (
+                        file_identity(cur_fd) == file_identity(self.root_fd)
+                        and _root_identity_digest(path, cur_fd) == self.pin.root_identity
+                    )
+                finally:
+                    os.close(cur_fd)
+            current, opened = stat_nofollow(path), os.fstat(self.root_fd)
             return (
                 stat.S_ISDIR(current.st_mode)
                 and (current.st_dev, current.st_ino) == (opened.st_dev, opened.st_ino)
@@ -194,24 +228,25 @@ class AgentWorkspaceSettings:
             or len(_encode(self._guard_metadata()).encode("utf-8")) > 65_536
         ):
             raise ValueError("Workspace host guards exceed their native bound")
-        host = WorkspaceSelection(root=str(host_workspace), readonly_paths=[])
+        host_canonical = _canonical(host_workspace)
+        host = WorkspaceSelection(
+            root=host_canonical.as_posix() if IS_WINDOWS else str(host_canonical),
+            readonly_paths=[],
+        )
+        if IS_WINDOWS:
+            from core.platform import win32_sandbox
+
+            win32_sandbox.cleanup_orphaned_profiles(host_canonical)
         if self.path is None:
             self.db, created = sqlite3.connect(":memory:", timeout=0.5), True
         else:
-            self.db, created = _storage(self.path, host.root, report_created=True)
+            self.db, created = _storage(self.path, host_canonical, report_created=True)
         try:
             if self.path is not None:
-                self._lock_fd = os.open(self.path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
-                opened, actual = os.fstat(self._lock_fd), self.path.stat(follow_symlinks=False)
-                if (
-                    not stat.S_ISREG(opened.st_mode)
-                    or opened.st_uid != os.geteuid()
-                    or opened.st_nlink != 1
-                    or opened.st_mode & 0o077
-                    or (opened.st_dev, opened.st_ino) != (actual.st_dev, actual.st_ino)
-                ):
-                    raise WorkspaceUnavailable
-                fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    self._lock_fd = acquire_sqlite_owner_lock(self.path)
+                except (OSError, PermissionError) as exc:
+                    raise WorkspaceUnavailable from exc
             self.db.execute("PRAGMA busy_timeout=500")
             self.db.execute("PRAGMA synchronous=FULL")
             self.db.execute("BEGIN IMMEDIATE")
@@ -317,7 +352,19 @@ class AgentWorkspaceSettings:
     def _prepare(self, selection, revision, expected_identity=None):
         selection = WorkspaceSelection.model_validate(selection.model_dump())
         root = _canonical(selection.root)
-        if root in {Path("/"), Path("/tmp"), Path("/run"), Path("/proc"), Path.home()}:
+        if IS_WINDOWS:
+            forbidden_roots = {
+                Path(root.anchor),
+                Path.home(),
+                Path(os.path.abspath(tempfile.gettempdir())),
+            }
+            for var in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+                val = os.environ.get(var)
+                if val:
+                    forbidden_roots.add(Path(os.path.abspath(val)))
+            if root in forbidden_roots:
+                raise ValueError("Choose a dedicated native worker directory")
+        elif root in {Path("/"), Path("/tmp"), Path("/run"), Path("/proc"), Path.home()}:
             raise ValueError("Choose a dedicated native worker directory")
         hard = tuple(
             sorted(
@@ -337,14 +384,20 @@ class AgentWorkspaceSettings:
             if not path.is_dir():
                 raise ValueError("Read-only workspace folders must already exist")
             owner.append(path)
-        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = open_dir_nofollow(root)
         try:
-            opened, current = os.fstat(fd), root.stat(follow_symlinks=False)
-            if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
-                raise WorkspaceUnavailable
-            root_identity = _digest(
-                {"root": str(root), "device": opened.st_dev, "inode": opened.st_ino}
-            )
+            if IS_WINDOWS:
+                check_fd = open_dir_nofollow(root)
+                try:
+                    if file_identity(fd) != file_identity(check_fd):
+                        raise WorkspaceUnavailable
+                finally:
+                    os.close(check_fd)
+            else:
+                opened, current = os.fstat(fd), stat_nofollow(root)
+                if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
+                    raise WorkspaceUnavailable
+            root_identity = _root_identity_digest(root, fd)
             if expected_identity is not None and root_identity != expected_identity:
                 raise ValueError("Saved workspace root identity is unavailable")
             return WorkspaceContext(
@@ -516,7 +569,28 @@ class AgentWorkspaceSettings:
         )
 
     def snapshot(self):
-        from services.agent.tools import bwrap_path
+        if IS_WINDOWS:
+            from core.platform import win32_sandbox
+
+            execution_info = {
+                "shell_backend": "win32_sandbox",
+                "mode": "direct",
+                "binary_detected": win32_sandbox.is_available()[0],
+                "isolation_verified": False,
+                "supported_backends": ["win32_sandbox"],
+                "worktree_supported": False,
+            }
+        else:
+            from services.agent.tools import bwrap_path
+
+            execution_info = {
+                "shell_backend": "bubblewrap",
+                "mode": "direct",
+                "binary_detected": bwrap_path() is not None,
+                "isolation_verified": False,
+                "supported_backends": ["bubblewrap"],
+                "worktree_supported": False,
+            }
 
         state = self._state()
         desired_available, desired_error = True, None
@@ -560,14 +634,7 @@ class AgentWorkspaceSettings:
             or (self._apply_pending is not None and not self._apply_pending.done()),
             "operation_state": operations,
             "host_guards": self._guard_metadata(),
-            "execution": {
-                "shell_backend": "bubblewrap",
-                "mode": "direct",
-                "binary_detected": bwrap_path() is not None,
-                "isolation_verified": False,
-                "supported_backends": ["bubblewrap"],
-                "worktree_supported": False,
-            },
+            "execution": execution_info,
             "change_boundary": "settled_service",
             "limits": {
                 "readonly_paths": MAX_READONLY_PATHS,
@@ -821,7 +888,7 @@ class AgentWorkspaceSettings:
         for context in tuple(self._contexts):
             self._discard_context(context)
         if self._lock_fd is not None:
-            os.close(self._lock_fd)
+            release_sqlite_owner_lock(self._lock_fd)
             self._lock_fd = None
 
     def release_if_settled(self):

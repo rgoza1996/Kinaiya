@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from core.platform.security import ensure_owner_dir
 from packages.distribution.releases import (
     MAX_ASSET_BYTES,
     ReleaseError,
@@ -16,9 +17,11 @@ from packages.distribution.releases import (
     verify_artifact,
 )
 from services.distribution.installation import (
+    IS_WINDOWS,
     SUPPORTED_ROLE_ADAPTERS,
     InstallError,
     Layout,
+    _same_path,
     apt_simulation_command,
     current_receipt,
     dependency_install_command,
@@ -50,9 +53,7 @@ from services.distribution.terminal import open_terminal
 
 
 def configure(commands):
-    install = commands.add_parser(
-        "install", help="Verify and stage an official native Linux release"
-    )
+    install = commands.add_parser("install", help="Verify and stage an official native release")
     install.add_argument("--channel", choices=("stable", "nightly"), default="stable")
     install.add_argument(
         "--yes", action="store_true", help="Confirm the displayed installation plan"
@@ -270,7 +271,7 @@ def chosen_layout(home: Path | None = None):
             raise InstallError(
                 "Invalid managed layout; preserve existing files for recovery"
             ) from None
-        if layout.install != Path(root):
+        if not _same_path(layout.install, root):
             raise InstallError("Managed layout does not match launcher install root")
     else:
         recorded = load_recorded_layout(home)
@@ -762,7 +763,7 @@ def dispatch(args):
                     else {}
                 ),
                 "install": str(target_layout.install),
-                "launcher": str(target_layout.bin / "kinaiya"),
+                "launcher": str(target_layout.bin / ("kinaiya.cmd" if IS_WINDOWS else "kinaiya")),
                 "config": str(target_layout.config),
                 "data": str(target_layout.data),
                 "workspace": str(target_layout.workspace),
@@ -796,7 +797,7 @@ def dispatch(args):
     if args.command == "install":
         install_dir = getattr(args, "install_dir", None)
         install_location = getattr(args, "install_location", None)
-        home = layout.config.parent.parent
+        home = Path.home() if IS_WINDOWS else layout.config.parent.parent
         invoking_dir = _invoking_directory()
         if install_dir is not None or install_location is not None or args.yes:
             layout, _ = resolve_install_location(
@@ -867,7 +868,7 @@ def dispatch(args):
         except InstallError as exc:
             reporter.cancel(str(exc))
             raise
-        layout.cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+        ensure_owner_dir(layout.cache, inherit_children=IS_WINDOWS)
         reporter.enable_log_persistence()
         reporter.start_stage("dependencies")
         try:
@@ -896,10 +897,11 @@ def dispatch(args):
             except (InstallError, ReleaseError) as exc:
                 reporter.fail_stage("staging", str(exc))
                 raise
+        launcher_name = "kinaiya.cmd" if IS_WINDOWS else "kinaiya"
         result = {
             "installed": plan["release"],
             "ready": False,
-            "launcher": str(layout.bin / "kinaiya"),
+            "launcher": str(layout.bin / launcher_name),
             "log": str(reporter.log_path),
             "next": "kinaiya setup; kinaiya serve host",
         }
@@ -908,8 +910,8 @@ def dispatch(args):
 
             reporter.start_stage("setup_handoff")
             # The bootstrap interpreter intentionally lacks runtime dependencies.
-            setup_cmd = [str(layout.bin / "kinaiya"), "setup"]
-            if not sys.stdin.isatty():
+            setup_cmd = [str(layout.bin / launcher_name), "setup"]
+            if not IS_WINDOWS and not sys.stdin.isatty():
                 try:
                     with open("/dev/tty", "rb", buffering=0) as tty_in:
                         result["setup_exit_code"] = subprocess.run(

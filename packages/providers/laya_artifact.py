@@ -9,12 +9,16 @@ import json
 import os
 import re
 import stat
+import sys
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
+
+from core.platform.fs import open_dir_nofollow, open_nofollow
+from core.platform.security import harden_owner_only
 
 ARTIFACT_HEADER = "X-Kinaiya-Laya-Artifact-SHA256"
 WORKER_PID_HEADER = "X-Kinaiya-Laya-Worker-Pid"
@@ -54,10 +58,9 @@ def _object(pairs):
 
 
 def _open(path, *, directory=False, parent=None):
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     if directory:
-        flags |= os.O_DIRECTORY
-    return os.open(path, flags, dir_fd=parent)
+        return open_dir_nofollow(path, dir_fd=parent)
+    return open_nofollow(path, os.O_RDONLY, dir_fd=parent, share_for_replace=True)
 
 
 @contextmanager
@@ -66,12 +69,8 @@ def _directory(path):
     path = Path(path).absolute()
     if ".." in path.parts:
         raise ArtifactError("Artifact paths cannot contain parent traversal")
-    fd = _open(path.anchor, directory=True)
+    fd = open_dir_nofollow(path)
     try:
-        for part in path.parts[1:]:
-            next_fd = _open(part, directory=True, parent=fd)
-            os.close(fd)
-            fd = next_fd
         yield fd
     finally:
         os.close(fd)
@@ -80,7 +79,7 @@ def _directory(path):
 @contextmanager
 def _file(root_fd, name):
     parts = name.split("/")
-    parent = os.dup(root_fd)
+    parent = open_dir_nofollow(".", dir_fd=root_fd)
     try:
         for part in parts[:-1]:
             next_fd = _open(part, directory=True, parent=parent)
@@ -147,6 +146,8 @@ def verified_laya_checkpoint(model_dir, manifest_path, expected_sha256):
             for name, entry in entries.items():
                 destination = snapshot / name
                 destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                if sys.platform == "win32":
+                    harden_owner_only(destination.parent, is_dir=True)
                 digest = hashlib.sha256()
                 with _file(source, name) as original, destination.open("xb") as copied:
                     before = os.fstat(original.fileno())
@@ -167,7 +168,10 @@ def verified_laya_checkpoint(model_dir, manifest_path, expected_sha256):
                     != (after.st_mtime_ns, after.st_ctime_ns)
                 ):
                     raise ArtifactError("Artifact bytes changed or digest mismatch")
-                destination.chmod(0o400)
+                if sys.platform != "win32":
+                    destination.chmod(0o400)
+                else:
+                    harden_owner_only(destination, is_dir=False)
             yield VerifiedCheckpoint(
                 expected_sha256,
                 alias,

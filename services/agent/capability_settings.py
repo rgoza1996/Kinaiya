@@ -1,17 +1,19 @@
 """Protected native availability and intent-before-effect extension activation."""
 
 import asyncio
-import fcntl
 import json
 import os
 import re
 import secrets
 import sqlite3
-import stat
-import time
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 
+from core.platform.fs import file_identity, open_nofollow
+from core.platform.locking import lock_fd, unlock_fd
+from core.platform.security import harden_owner_only, verify_owner_only
+from core.platform.storage import locked_storage_dir
 from packages.contracts.agent_tools import NATIVE_TOOL_ORDER
 from packages.contracts.capability_settings import (
     MAX_REVISION,
@@ -65,25 +67,14 @@ def _opening(path, workspace):
         or path.is_relative_to(Path(workspace).resolve())
     ):
         raise ValueError("Capability storage must be protected outside the workspace")
-    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        deadline = time.monotonic() + 5
-        while True:
-            try:
-                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise CapabilityUnconfirmed("Capability startup is busy") from None
-                time.sleep(0.01)
-        actual, opened = path.parent.stat(), os.fstat(directory)
-        if (actual.st_dev, actual.st_ino) != (opened.st_dev, opened.st_ino):
-            raise ValueError("Capability parent identity changed")
-        db, created = _storage(path, workspace, report_created=True)
-        yield db, created, path
-    finally:
-        os.close(directory)
+        with locked_storage_dir(path, workspace=workspace, timeout_s=5.0):
+            db, created = _storage(path, workspace, report_created=True)
+            yield db, created, path
+    except OSError as exc:
+        if "timed out" in str(exc):
+            raise CapabilityUnconfirmed("Capability startup is busy") from None
+        raise
 
 
 class CapabilitySettings:
@@ -93,6 +84,7 @@ class CapabilitySettings:
         self.closed, self._failed = False, False
         self._owner_fd = None
         self._path = None
+        self._file_identity = None
         self.operations = set()
         self.actual_operations = set()
         self.native_workers = set()
@@ -100,19 +92,31 @@ class CapabilitySettings:
             with _opening(path, workspace) as (self.db, created, actual_path):
                 if actual_path is not None:
                     self._path = actual_path
-                    self._owner_fd = os.open(
-                        actual_path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
-                    )
-                    fd, actual = os.fstat(self._owner_fd), actual_path.stat(follow_symlinks=False)
-                    if (
-                        not stat.S_ISREG(fd.st_mode)
-                        or fd.st_uid != os.geteuid()
-                        or fd.st_nlink != 1
-                        or fd.st_mode & 0o077
-                        or (fd.st_dev, fd.st_ino) != (actual.st_dev, actual.st_ino)
-                    ):
-                        raise ValueError("Capability storage identity changed")
-                    fcntl.flock(self._owner_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    check_fd = open_nofollow(actual_path, os.O_RDONLY, share_for_replace=True)
+                    try:
+                        verify_owner_only(check_fd, is_dir=False, label="Capability storage")
+                        self._file_identity = file_identity(check_fd)
+                    finally:
+                        os.close(check_fd)
+                    if sys.platform == "win32":
+                        lock_path = actual_path.with_name(actual_path.name + ".lock")
+                        created_lock = False
+                        try:
+                            self._owner_fd = open_nofollow(
+                                lock_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600
+                            )
+                            created_lock = True
+                        except FileExistsError:
+                            self._owner_fd = open_nofollow(lock_path, os.O_RDWR, 0o600)
+                        if created_lock:
+                            harden_owner_only(self._owner_fd, is_dir=False)
+                        verify_owner_only(self._owner_fd, is_dir=False, label="Capability lock")
+                        lock_fd(self._owner_fd, exclusive=True, nonblocking=True)
+                    else:
+                        self._owner_fd = open_nofollow(actual_path, os.O_RDWR, 0o600)
+                        if file_identity(self._owner_fd) != self._file_identity:
+                            raise ValueError("Capability storage identity changed")
+                        lock_fd(self._owner_fd, exclusive=True, nonblocking=True)
                 self.db.execute("PRAGMA synchronous=FULL")
                 self.db.execute("PRAGMA busy_timeout=500")
                 with self._transaction(initial=True):
@@ -175,9 +179,15 @@ class CapabilitySettings:
         if self.closed or self._failed or self.db.execute("PRAGMA user_version").fetchone()[0] != 1:
             raise CapabilityUnconfirmed("Capability authority is unavailable")
         if self._path is not None:
-            actual, opened = self._path.stat(follow_symlinks=False), os.fstat(self._owner_fd)
-            if (actual.st_dev, actual.st_ino) != (opened.st_dev, opened.st_ino):
-                raise CapabilityUnconfirmed("Capability file identity changed")
+            try:
+                check_fd = open_nofollow(self._path, os.O_RDONLY, share_for_replace=True)
+                try:
+                    if file_identity(check_fd) != self._file_identity:
+                        raise CapabilityUnconfirmed("Capability file identity changed")
+                finally:
+                    os.close(check_fd)
+            except OSError:
+                raise CapabilityUnconfirmed("Capability file identity changed") from None
         objects = self.db.execute(
             "SELECT CASE WHEN length(type)<=5 THEN type END,CASE WHEN length(name)<=64 THEN name END FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' LIMIT 3"
         ).fetchall()
@@ -696,5 +706,9 @@ class CapabilitySettings:
         self.closed = True
         self.db.close()
         if self._owner_fd is not None:
+            try:
+                unlock_fd(self._owner_fd)
+            except OSError:
+                pass
             os.close(self._owner_fd)
             self._owner_fd = None

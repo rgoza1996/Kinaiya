@@ -293,13 +293,28 @@ def test_bad_assets_fail_before_any_runtime_import(tmp_path, monkeypatch, failur
     elif failure == "root_symlink":
         original = root
         root = tmp_path / "linked"
-        root.symlink_to(original, target_is_directory=True)
+        if sys.platform == "win32":
+            import _winapi
+
+            _winapi.CreateJunction(str(original), str(root))
+        else:
+            root.symlink_to(original, target_is_directory=True)
     elif failure == "directory_symlink":
         (root / "voices").rename(tmp_path / "actual-voices")
-        (root / "voices").symlink_to(tmp_path / "actual-voices", target_is_directory=True)
+        if sys.platform == "win32":
+            import _winapi
+
+            _winapi.CreateJunction(str(tmp_path / "actual-voices"), str(root / "voices"))
+        else:
+            (root / "voices").symlink_to(tmp_path / "actual-voices", target_is_directory=True)
     else:
         target.rename(tmp_path / "actual-preset")
-        target.symlink_to(tmp_path / "actual-preset")
+        try:
+            target.symlink_to(tmp_path / "actual-preset")
+        except OSError as exc:
+            if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
+                raise
+            pytest.skip("Windows file symlink requires Developer Mode")
     backend = vv.VibeVoiceBackend(root, vv.VIBEVOICE_VOICE)
     with pytest.raises(
         vv.TTSBackendError, match="^Pinned VibeVoice CPU assets or runtime are unavailable$"
@@ -358,7 +373,12 @@ def test_runtime_distribution_and_resolved_implementation_are_checked(
         source.write_bytes(b"modified" + data[8:])
     elif failure == "symlink":
         source.rename(root / "actual-runtime.py")
-        source.symlink_to(root / "actual-runtime.py")
+        try:
+            source.symlink_to(root / "actual-runtime.py")
+        except OSError as exc:
+            if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
+                raise
+            pytest.skip("Windows file symlink requires Developer Mode")
     with pytest.raises((vv.TTSBackendError, OSError)):
         vv._verify_runtime(manifest)
 

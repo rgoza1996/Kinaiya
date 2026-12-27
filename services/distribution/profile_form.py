@@ -73,31 +73,13 @@ def _readline(tty, label: str) -> str:
 
 
 def masked_input(tty, label: str) -> str:
-    """Read one line without echo when ``tty`` is a real terminal.
+    """Read one line without echo when ``tty`` is a real terminal."""
+    from core.platform.console import read_masked_secret
 
-    Non-terminal streams (pipes, test fixtures) do not echo, so they are read
-    directly. #389 owns the richer masked-entry contract; this is the minimal
-    shared-safe fallback until that lands.
-    """
     try:
-        import termios
-
-        fd = tty.fileno()
-        if not tty.isatty():
-            raise OSError
-        previous = termios.tcgetattr(fd)
-    except (ImportError, AttributeError, OSError, ValueError):
-        return _readline(tty, label)
-    hidden = list(previous)
-    hidden[3] &= ~termios.ECHO
-    try:
-        termios.tcsetattr(fd, termios.TCSADRAIN, hidden)
-        value = _readline(tty, label)
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, previous)
-        tty.write("\n")
-        tty.flush()
-    return value
+        return read_masked_secret(tty, label)
+    except (KeyboardInterrupt, EOFError):
+        raise ProfileFormCancelled("Cancelled; no profile was saved.") from None
 
 
 def confirm(tty, label: str, *, default: bool = False) -> bool | None:

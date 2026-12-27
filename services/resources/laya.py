@@ -2,6 +2,7 @@
 
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Literal
 
@@ -9,9 +10,17 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from packages.providers.laya import LayaRoutingProvider
 from packages.providers.laya_artifact import valid_artifact_sha256
-from packages.resources.gpu import read_amd_memory, read_amd_process_vram, valid_pci_bus_id
+from packages.resources.gpu import (
+    read_amd_memory,
+    read_amd_process_vram,
+    read_gpu_memory,
+    read_gpu_process_vram,
+    valid_pci_bus_id,
+)
 from packages.resources.processes import WorkerSpec
 from services.resources.client import local_base
+
+IS_WINDOWS = sys.platform == "win32"
 
 CHILD_SECRET_ENV = "KINAIYA_LAYA_WORKER_SECRET"
 
@@ -127,6 +136,9 @@ async def laya_ready(settings, probe, process):
     if settings.device == "cuda":
         memory = read_amd_memory(settings.pci_bus_id)
         used = read_amd_process_vram(process.pid, settings.pci_bus_id)
+        if IS_WINDOWS and memory is None:
+            memory = read_gpu_memory(settings.pci_bus_id)
+            used = read_gpu_process_vram(process.pid, settings.pci_bus_id)
         if memory is None or used is None or not 0 < used <= memory["total_bytes"]:
             return False
     return True
@@ -135,6 +147,10 @@ async def laya_ready(settings, probe, process):
 def laya_gpu_sample(settings, manager):
     """Driver telemetry only; WorkerManager alone establishes process ownership."""
     memory = read_amd_memory(settings.pci_bus_id)
+    used_fn = read_amd_process_vram
+    if IS_WINDOWS and memory is None:
+        memory = read_gpu_memory(settings.pci_bus_id)
+        used_fn = read_gpu_process_vram
     if memory is None:
         return None
     worker = manager.status()["workers"]["laya"]
@@ -146,7 +162,7 @@ def laya_gpu_sample(settings, manager):
             return None
         used = 0  # No child started, or its retained ownership handles proved release.
     elif worker["state"] == "running" and worker["ready"] and worker["rss_bytes"] is not None:
-        used = read_amd_process_vram(worker["owned_pid"], settings.pci_bus_id)
+        used = used_fn(worker["owned_pid"], settings.pci_bus_id)
         if used is None or used > memory["total_bytes"]:
             return None
     else:

@@ -9,12 +9,10 @@ Config files (`config.json`) store only the environment variable reference name
 
 from __future__ import annotations
 
-import fcntl
-import io
 import os
 import re
 import stat
-import termios
+import sys
 import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -22,6 +20,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from core.platform.console import read_masked_secret
+from core.platform.fs import (
+    atomic_replace,
+    has_reparse_point_ancestor,
+    is_reparse_point,
+    open_nofollow,
+)
+from core.platform.locking import lock_fd, unlock_fd
+from core.platform.security import ensure_owner_dir, harden_owner_only, verify_owner_only
 from services.distribution.installation import InstallError
 
 MASKED_KEY_INDICATOR = "••••••••"
@@ -159,12 +166,14 @@ def _parse_dotenv_lines(content: str) -> list[_EnvLine]:
 
 def _check_not_symlink(path: Path) -> None:
     abs_path = Path(os.path.abspath(path))
-    if path.is_symlink() or abs_path.is_symlink():
+    if is_reparse_point(path) or is_reparse_point(abs_path):
         raise InstallError("Credential storage path cannot use symlink aliases")
     if abs_path.exists() and abs_path.resolve() != abs_path:
         raise InstallError("Credential storage path cannot traverse symlinked directories")
     if abs_path.parent.exists() and (
-        abs_path.parent.is_symlink() or abs_path.parent.resolve() != abs_path.parent
+        is_reparse_point(abs_path.parent)
+        or has_reparse_point_ancestor(abs_path.parent)
+        or abs_path.parent.resolve() != abs_path.parent
     ):
         raise InstallError("Credential storage directory cannot use symlink aliases")
 
@@ -172,25 +181,32 @@ def _check_not_symlink(path: Path) -> None:
 @contextmanager
 def _credentials_lock(env_path: Path):
     _check_not_symlink(env_path)
-    env_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ensure_owner_dir(env_path.parent)
     _check_not_symlink(env_path.parent)
     lock_path = env_path.with_name(env_path.name + ".lock")
     _check_not_symlink(lock_path)
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    created = False
     try:
-        fd = os.open(lock_path, flags, 0o600)
+        try:
+            fd = open_nofollow(lock_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+            created = True
+        except FileExistsError:
+            fd = open_nofollow(lock_path, os.O_RDWR, 0o600)
     except OSError:
         raise InstallError("Refusing unsafe or inaccessible credential lock file") from None
     try:
+        if created:
+            harden_owner_only(fd, is_dir=False)
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise InstallError("Credential lock target must be a regular file")
-        os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        harden_owner_only(fd, is_dir=False)
+        verify_owner_only(fd, is_dir=False, label=str(lock_path))
+        lock_fd(fd, exclusive=True, nonblocking=False)
         yield
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            unlock_fd(fd)
         except OSError:
             pass
         os.close(fd)
@@ -200,9 +216,8 @@ def _read_dotenv_unlocked(env_path: Path) -> tuple[list[_EnvLine], dict[str, str
     _check_not_symlink(env_path)
     if not os.path.lexists(env_path):
         return [], {}
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(env_path, flags)
+        fd = open_nofollow(env_path, os.O_RDONLY, share_for_replace=True)
     except OSError:
         raise InstallError("Refusing symlinked or unreadable credential .env file") from None
     try:
@@ -211,6 +226,8 @@ def _read_dotenv_unlocked(env_path: Path) -> tuple[list[_EnvLine], dict[str, str
             raise InstallError("Credential .env path must be a regular file")
         if st.st_size > 1024 * 1024:
             raise InstallError("Credential .env file exceeds size bound")
+        if sys.platform == "win32":
+            verify_owner_only(fd, is_dir=False, label=str(env_path))
         with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as stream:
             content = stream.read()
     finally:
@@ -225,22 +242,21 @@ def _read_dotenv_unlocked(env_path: Path) -> tuple[list[_EnvLine], dict[str, str
 
 def _write_dotenv_unlocked(env_path: Path, content: str) -> None:
     _check_not_symlink(env_path)
-    env_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ensure_owner_dir(env_path.parent)
     _check_not_symlink(env_path.parent)
     tmp_path = env_path.with_name(f".{env_path.name}.{uuid.uuid4().hex}.tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(tmp_path, flags, 0o600)
+        fd = open_nofollow(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except OSError:
         raise InstallError("Failed to create temporary credential file safely") from None
     try:
-        os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
+        harden_owner_only(fd, is_dir=False)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(tmp_path, env_path)
-        os.chmod(env_path, stat.S_IRUSR | stat.S_IWUSR)
+        atomic_replace(tmp_path, env_path)
+        harden_owner_only(env_path, is_dir=False)
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -579,58 +595,12 @@ def _read_masked_line(
     tty, prompt_text: str, *, getpass_fn: Callable[[str], str] | None = None
 ) -> str:
     """Read a secret line without echoing characters to the terminal."""
-    if getpass_fn is not None:
-        tty.write(prompt_text)
-        tty.flush()
-        try:
-            raw = getpass_fn("")
-        except (KeyboardInterrupt, EOFError):
-            tty.write("\n")
-            tty.flush()
-            raise InstallError("Setup cancelled; no configuration written") from None
-        tty.write("\n")
-        tty.flush()
-        return raw
-
-    fileno: int | None = None
-    if hasattr(tty, "fileno"):
-        try:
-            fd = tty.fileno()
-            if isinstance(fd, int) and os.isatty(fd):
-                fileno = fd
-        except (OSError, ValueError, io.UnsupportedOperation):
-            fileno = None
-
-    if fileno is not None:
-        tty.write(prompt_text)
-        tty.flush()
-        old_attrs = termios.tcgetattr(fileno)
-        new_attrs = list(old_attrs)
-        new_attrs[3] = new_attrs[3] & ~termios.ECHO
-        try:
-            termios.tcsetattr(fileno, termios.TCSADRAIN, new_attrs)
-            line = tty.readline()
-        except (KeyboardInterrupt, EOFError):
-            raise InstallError("Setup cancelled; no configuration written") from None
-        finally:
-            termios.tcsetattr(fileno, termios.TCSADRAIN, old_attrs)
-            tty.write("\n")
-            tty.flush()
-        if not line:
-            raise InstallError("Setup cancelled: terminal input closed")
-        return line.rstrip("\r\n")
-
-    tty.write(prompt_text)
-    tty.flush()
     try:
-        line = tty.readline()
-    except (KeyboardInterrupt, EOFError):
-        tty.write("\n")
-        tty.flush()
+        return read_masked_secret(tty, prompt_text, getpass_fn=getpass_fn)
+    except (KeyboardInterrupt, EOFError) as exc:
+        if isinstance(exc, EOFError):
+            raise InstallError("Setup cancelled: terminal input closed") from None
         raise InstallError("Setup cancelled; no configuration written") from None
-    if not line:
-        raise InstallError("Setup cancelled: terminal input closed")
-    return line.rstrip("\r\n")
 
 
 def prompt_masked_api_key(

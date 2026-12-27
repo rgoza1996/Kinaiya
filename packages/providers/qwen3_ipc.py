@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import sys
 from pathlib import Path
 
 from packages.providers.whistle_ipc import (
@@ -14,6 +15,7 @@ from packages.providers.whistle_ipc import (
     send_frame,
     socket_path,
     token,
+    verify_sandbox_acl,
     write_frame,
 )
 
@@ -47,6 +49,7 @@ __all__ = [
     "send_frame",
     "socket_path",
     "token",
+    "verify_sandbox_acl",
     "write_frame",
 ]
 
@@ -139,7 +142,12 @@ def parse_hello(value, pid, *, max_input_tokens, max_new_tokens):
         or value["revision"] != REVISION
         or value["manifest_sha256"] != MANIFEST_SHA256
         or not valid_runtime
-        or value["isolation"] != "seccomp-network-v1"
+        or value["isolation"]
+        not in (
+            {"lpac-network-v1", "seccomp-network-v1"}
+            if sys.platform == "win32"
+            else {"seccomp-network-v1"}
+        )
         or value["input_mode"] != "sealed-safetensors-v1"
         or any(type(value[key]) is not int or value[key] != count for key, count in limits.items())
     ):

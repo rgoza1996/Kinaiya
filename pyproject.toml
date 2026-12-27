@@ -53,7 +53,11 @@ testpaths = ["tests"]
 # Release tooling is source-only, not installed as part of the runtime package.
 # Keep console-script pytest and python -m pytest on the same import path.
 pythonpath = ["."]
-markers = ["live: opt-in real provider integration", "sandbox: requires Linux bubblewrap"]
+markers = [
+  "live: opt-in real provider integration",
+  "sandbox: requires Linux bubblewrap",
+  "win32_sandbox: requires Windows 11 AppContainer/LPAC sandbox",
+]
 
 [tool.ruff]
 line-length = 100

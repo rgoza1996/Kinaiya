@@ -3,8 +3,10 @@ import 'package:flutter/material.dart';
 
 import 'api/client.dart';
 import 'app.dart';
+import 'audio/speech_audio.dart';
 import 'config/connection.dart';
 import 'config/device_pairing.dart';
+import 'config/host_bridge.dart';
 import 'state/app_state.dart';
 
 void main() {
@@ -15,6 +17,7 @@ void main() {
       : localPage
       ? DevicePairing(const BrowserDeviceStore(), acceptsCode: false)
       : null;
+  final hostBridge = createDesktopHostBridge();
   final state = AppState(
     devicePairing: pairing,
     localSignInExchange: pairing == null
@@ -31,5 +34,11 @@ void main() {
     decisionsBase: profile.decisionsUrl,
     ownerToken: profile.ownerToken,
   );
-  runApp(KinaiyaApp(state: state));
+  runApp(
+    KinaiyaApp(
+      state: state,
+      audio: hostBridge != null ? speechAudio() : null,
+      hostBridge: hostBridge,
+    ),
+  );
 }

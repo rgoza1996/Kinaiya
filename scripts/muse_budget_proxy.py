@@ -11,15 +11,11 @@ import argparse
 import base64
 import binascii
 import email.policy
-import fcntl
 import hashlib
 import importlib.util
 import json
 import math
-import os
-import stat
 import struct
-import tempfile
 import threading
 import time
 import urllib.error
@@ -28,6 +24,9 @@ from contextlib import contextmanager
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from core.platform.locking import file_lock
+from core.platform.storage import atomic_write_private_bytes
 
 MODEL = "muse-spark-1.3-contributor"
 OUTPUT_CAP = 65536
@@ -572,30 +571,13 @@ def reconcile(state):
 @contextmanager
 def ledger_owner(path):
     """An OS lock prevents duplicate gateways from independently spending one ledger."""
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o077:
-            raise ValueError("Unsafe budget lock")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with file_lock(str(path) + ".lock", exclusive=True, nonblocking=True):
         yield
-    finally:
-        os.close(fd)
 
 
 def save():
-    LEDGER.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=".budget-", dir=LEDGER.parent)
-    try:
-        with os.fdopen(fd, "w") as stream:
-            stream.write(json.dumps(STATE, indent=2, allow_nan=False) + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(name, LEDGER)
-    finally:
-        if os.path.exists(name):
-            os.unlink(name)
+    payload = (json.dumps(STATE, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    atomic_write_private_bytes(LEDGER, payload, mode=0o600)
 
 
 class Handler(BaseHTTPRequestHandler):

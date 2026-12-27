@@ -1,14 +1,22 @@
 """Native immutable task-program execution; no external/model requests."""
 
 import asyncio
-import fcntl
 import hashlib
 import os
 import shlex
 import stat
+import sys
 import time
 
 import pytest
+
+if sys.platform == "win32":
+    pytest.skip(
+        "Linux fcntl/O_NOFOLLOW/bwrap task program runner tests; see test_win32_sandbox.py for Windows",
+        allow_module_level=True,
+    )
+
+import fcntl
 
 from core.policy import ApprovalError, PolicyDenied, ToolPolicy
 from core.policy.tool_admission import native_tool_admission

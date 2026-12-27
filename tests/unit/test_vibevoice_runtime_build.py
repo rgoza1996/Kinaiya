@@ -8,10 +8,17 @@ import errno
 import hashlib
 import importlib.util
 import json
+import sys
 import zipfile
 from pathlib import Path
 
 import pytest
+
+if sys.platform == "win32":
+    pytest.skip(
+        "Linux O_DIRECTORY / O_NOFOLLOW wheel builder script tests",
+        allow_module_level=True,
+    )
 
 
 def load_repository_script(name):

@@ -16,7 +16,6 @@ process group.
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import hashlib
 import math
 import os
@@ -26,9 +25,19 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 
+from core.platform.fs import (
+    IS_WINDOWS,
+    atomic_replace,
+    file_identity,
+    has_reparse_point_ancestor,
+    is_reparse_point,
+    open_nofollow,
+    unlink_nofollow,
+)
 from core.policy import ApprovalError, PolicyDenied, ToolPolicy
 from core.policy.tool_admission import admit_native_tool, check_native_arguments
 from core.supervision import (
@@ -52,7 +61,15 @@ SHELL_OUTPUT_CAP = 262144
 SHELL_OUTPUT_HARD_MAX = 2 * 1024 * 1024
 PROGRAM_MAX_BYTES = 64 * 1024 * 1024
 PROGRAM_INPUT_MAX_BYTES = 32 * 1024 * 1024
-_PROGRAM_SEALS = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+if not IS_WINDOWS:
+    import fcntl
+
+    _PROGRAM_SEALS = (
+        fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+    )
+else:
+    fcntl = None  # type: ignore[assignment]
+    _PROGRAM_SEALS = 0
 _NETWORK_RESOLV = Path("/etc/resolv.conf")
 _NETWORK_CA_BUNDLE = Path("/etc/ssl/certs/ca-certificates.crt")
 _NETWORK_CA_DIRECTORY = Path("/etc/ssl/certs")
@@ -130,6 +147,8 @@ def shell_directory(policy: ToolPolicy, value: str | None = None) -> Path:
     ):
         raise PolicyDenied("Shell directory must be a relative workspace directory")
     candidate = policy.workspace / value
+    if is_reparse_point(candidate) or has_reparse_point_ancestor(candidate):
+        raise PolicyDenied("Shell directory must exist without symlink aliases")
     try:
         resolved = policy.resolve_path(candidate)
     except RuntimeError as exc:
@@ -164,6 +183,18 @@ def _readonly_bindings(policy: ToolPolicy):
     """Pin reference sources and ancestor mountpoints until BWrap owns them."""
     roots = _workspace_readonly_roots(policy)
     pinned = getattr(policy, "_workspace_root_fd", None)
+    if IS_WINDOWS:
+        from core.platform import win32_sandbox
+
+        policy.check_workspace()
+        try:
+            for root in roots:
+                if root != policy.workspace:
+                    win32_sandbox._validate_readonly_tree(root)
+        except (OSError, ValueError, PermissionError) as exc:
+            raise PolicyDenied("shell read-only reference cannot be pinned") from exc
+        yield (), ()
+        return
     if not roots and pinned is None:
         yield (), ()
         return
@@ -398,12 +429,22 @@ def build_bwrap_args(
 
 
 class RunningProc:
-    """Handle to a live sandboxed child, killable as a process group."""
+    """Handle to a live sandboxed child, killable as a process group or Job Object."""
 
-    def __init__(self, proc: asyncio.subprocess.Process) -> None:
+    def __init__(self, proc: asyncio.subprocess.Process | object) -> None:
         self._proc = proc
 
     async def kill(self) -> None:
+        if IS_WINDOWS:
+            from core.platform import win32_sandbox
+
+            if isinstance(self._proc, win32_sandbox.Win32SandboxedProcess):
+                self._proc.terminate_job(1)
+                try:
+                    await asyncio.to_thread(self._proc.wait, 5.0)
+                except (TimeoutError, Exception):
+                    pass
+                return
         import os
         import signal
 
@@ -453,6 +494,137 @@ async def _collect_bounded(proc: asyncio.subprocess.Process, timeout: float) -> 
     return bytes(buf), truncated
 
 
+async def _collect_bounded_win32(proc, timeout: float) -> tuple[bytes, bool]:
+    """Drain merged stdout/stderr from Win32SandboxedProcess within timeout & byte cap."""
+    buf = bytearray()
+    total = 0
+    truncated = False
+    try:
+        async with asyncio.timeout(timeout):
+            while True:
+                chunk = await asyncio.to_thread(proc.read_stdout_chunk, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                room = SHELL_OUTPUT_CAP - len(buf)
+                if room > 0:
+                    buf += chunk[:room]
+                if total > SHELL_OUTPUT_CAP:
+                    truncated = True
+                if total > SHELL_OUTPUT_HARD_MAX:
+                    await asyncio.shield(RunningProc(proc).kill())
+                    raise ToolFailure("shell output exceeded the 2 MiB bound; killed")
+            await asyncio.to_thread(proc.wait, timeout)
+    except TimeoutError:
+        await asyncio.shield(RunningProc(proc).kill())
+        raise ToolFailure(f"shell timed out after {timeout:.0f}s; killed") from None
+    return bytes(buf), truncated
+
+
+async def _run_shell_win32(
+    policy: ToolPolicy,
+    command: str,
+    timeout: float,
+    objective_revision: int,
+    *,
+    proc_slot: dict[str, RunningProc | None] | None = None,
+    _win32_program_ctx: tuple | None = None,
+) -> tuple[str, Evidence]:
+    from core.platform import win32_sandbox
+
+    try:
+        cwd = shell_directory(policy)
+        if _win32_program_ctx is not None:
+            prog_handle, prog_path, input_handle, input_path, interpreter, prog_argv = (
+                _win32_program_ctx
+            )
+            mapped_argv = [
+                str(input_path) if item == "/kinaiya-input" else item for item in prog_argv
+            ]
+            if interpreter == "python3":
+                py_exe = win32_sandbox.find_system_python(exclude_root=policy.workspace)
+                if py_exe is None:
+                    raise ShellUnavailable("Native Windows python.exe is unavailable")
+                argv = [py_exe, "-B", str(prog_path), *mapped_argv]
+                extra_ro_dirs = (Path(py_exe).parent, Path(sys.base_prefix))
+            elif interpreter == "direct":
+                argv = [str(prog_path), *mapped_argv]
+                extra_ro_dirs = ()
+            else:
+                raise ToolFailure("Native program interpreter is unavailable on Windows")
+            proc = win32_sandbox.spawn_workspace_sandbox(
+                argv,
+                workspace=policy.workspace,
+                cwd=cwd,
+                deny_write=policy.deny_write,
+                network=policy.network,
+                readonly_roots=policy.readonly_roots,
+                protected_roots=policy.protected_roots,
+                extra_ro_dirs=extra_ro_dirs,
+                extra_ro_files=(prog_path, input_path),
+                cpu_s=int(math.ceil(timeout)) + 5,
+                capture_stdin=False,
+                capture_stdout=True,
+                capture_stderr=False,
+                merge_stderr_to_stdout=True,
+                layout_root=policy.workspace,
+            )
+        else:
+            shell_exe = win32_sandbox.find_windows_shell(workspace=policy.workspace)
+            argv = win32_sandbox.encode_powershell_command(command, shell_exe=shell_exe, cwd=cwd)
+            proc = win32_sandbox.spawn_workspace_sandbox(
+                argv,
+                workspace=policy.workspace,
+                cwd=cwd,
+                deny_write=policy.deny_write,
+                network=policy.network,
+                readonly_roots=policy.readonly_roots,
+                protected_roots=policy.protected_roots,
+                cpu_s=int(math.ceil(timeout)) + 5,
+                capture_stdin=False,
+                capture_stdout=True,
+                capture_stderr=False,
+                merge_stderr_to_stdout=True,
+                layout_root=policy.workspace,
+            )
+    except win32_sandbox.SandboxPolicyError as exc:
+        raise PolicyDenied(str(exc)) from exc
+    except win32_sandbox.SandboxUnavailableError as exc:
+        raise ShellUnavailable(f"shell unavailable: {exc}") from exc
+
+    handle = RunningProc(proc)
+    if proc_slot is not None:
+        proc_slot["proc"] = handle
+    try:
+        try:
+            raw, truncated = await _collect_bounded_win32(proc, timeout)
+        except asyncio.CancelledError:
+            await asyncio.shield(handle.kill())
+            raise
+        output = raw.decode("utf-8", errors="replace")
+        if truncated:
+            output += f"\n…[truncated subprocess output to {SHELL_OUTPUT_CAP} bytes]"
+        code = proc.returncode if proc.returncode is not None else 124
+        evidence = command_evidence(
+            command,
+            code,
+            output,
+            objective_revision,
+            f"shell exit={code}: {command[:120]}",
+            network_isolated=not policy.network,
+        )
+        observation = output[-OUTPUT_LIMIT:] if len(output) > OUTPUT_LIMIT else output
+        if truncated:
+            observation = "[output truncated] " + observation
+        if code != 0:
+            raise _FailedWithEvidence(f"shell exited {code}: {observation[-1000:]}", evidence)
+        return observation, evidence
+    finally:
+        proc.cleanup()
+        if proc_slot is not None:
+            proc_slot["proc"] = None
+
+
 async def run_shell(
     policy: ToolPolicy,
     command: str,
@@ -463,6 +635,7 @@ async def run_shell(
     digest: str | None = None,
     proc_slot: dict[str, RunningProc | None] | None = None,
     _program_fds: tuple[int, int] | None = None,
+    _win32_program_ctx: tuple | None = None,
 ) -> tuple[str, Evidence]:
     if not isinstance(command, str) or not command.strip():
         raise ToolFailure("shell requires a non-empty command string")
@@ -482,6 +655,15 @@ async def run_shell(
     policy.check_shell(
         approval_id=approval_id, digest=digest, objective_revision=objective_revision
     )
+    if IS_WINDOWS:
+        return await _run_shell_win32(
+            policy,
+            command,
+            timeout,
+            objective_revision,
+            proc_slot=proc_slot,
+            _win32_program_ctx=_win32_program_ctx,
+        )
     try:
         with _readonly_bindings(policy) as (bindings, descriptors):
             native = {} if _program_fds is None else {"_program_fds": _program_fds}
@@ -567,11 +749,20 @@ def task_program_command(interpreter: str, argv: list[str]) -> str:
     The supervisor substitutes its verified input/output paths before calling.
     Quoting preserves each argument as data; no placeholder is interpreted here.
     """
-    interpreters = {
-        "python3": ["/usr/bin/python3", "-B"],
-        "bash": ["/bin/bash", "--noprofile", "--norc"],
-        "direct": [],
-    }
+    if IS_WINDOWS:
+        from core.platform import win32_sandbox
+
+        py_exe = win32_sandbox.find_system_python() or sys.executable
+        interpreters = {
+            "python3": [py_exe, "-B"],
+            "direct": [],
+        }
+    else:
+        interpreters = {
+            "python3": ["/usr/bin/python3", "-B"],
+            "bash": ["/bin/bash", "--noprofile", "--norc"],
+            "direct": [],
+        }
     if type(interpreter) is not str or interpreter not in interpreters:
         raise ToolFailure("Native program interpreter is unavailable")
     if type(argv) is not list or len(argv) > 64:
@@ -589,6 +780,8 @@ def task_program_command(interpreter: str, argv: list[str]) -> str:
         total += size
     if total > 16384:
         raise ToolFailure("Native program arguments exceed their bound")
+    if IS_WINDOWS:
+        return subprocess.list2cmdline([*interpreters[interpreter], "/kinaiya-program", *argv])
     return shlex.join(["exec", *interpreters[interpreter], "/kinaiya-program", *argv])
 
 
@@ -677,6 +870,66 @@ async def run_program(
     are exactly those of run_shell. This returns command evidence only.
     """
     command = task_program_command(interpreter, argv)
+    if IS_WINDOWS:
+        import tempfile
+
+        from core.platform import win32_sandbox
+
+        with tempfile.TemporaryDirectory(prefix="kinaiya-prog-") as stage_dir:
+            stage = Path(stage_dir)
+            prog_name = "program.py" if interpreter == "python3" else "program.exe"
+            prog_handle = input_handle = None
+            try:
+                prog_handle, prog_path = win32_sandbox.pin_readonly_snapshot(
+                    program_fd,
+                    stage / prog_name,
+                    source_sha256,
+                    PROGRAM_MAX_BYTES,
+                    executable=interpreter == "direct",
+                )
+                input_handle, input_path = win32_sandbox.pin_readonly_snapshot(
+                    input_fd,
+                    stage / "input.bin",
+                    input_sha256,
+                    PROGRAM_INPUT_MAX_BYTES,
+                )
+            except BaseException as exc:
+                for h in (prog_handle, input_handle):
+                    if h is not None:
+                        try:
+                            win32_sandbox._kernel32.CloseHandle(win32_sandbox.wintypes.HANDLE(h))
+                        except OSError:
+                            pass
+                prog_handle = input_handle = None
+                if isinstance(exc, win32_sandbox.SandboxPolicyError):
+                    raise ToolFailure(str(exc)) from exc
+                raise
+            try:
+                return await run_shell(
+                    policy,
+                    command,
+                    timeout_s,
+                    objective_revision,
+                    approval_id=approval_id,
+                    digest=digest,
+                    proc_slot=proc_slot,
+                    _win32_program_ctx=(
+                        prog_handle,
+                        prog_path,
+                        input_handle,
+                        input_path,
+                        interpreter,
+                        argv,
+                    ),
+                )
+            finally:
+                # Close pinned FILE_SHARE_READ handles before TemporaryDirectory unlinks snapshots
+                for h in (prog_handle, input_handle):
+                    if h is not None:
+                        try:
+                            win32_sandbox._kernel32.CloseHandle(win32_sandbox.wintypes.HANDLE(h))
+                        except OSError:
+                            pass
     with _sealed_program_snapshot(
         program_fd, source_sha256, PROGRAM_MAX_BYTES, executable=interpreter == "direct"
     ) as entrypoint:
@@ -817,13 +1070,18 @@ def _read_file_snapshot(policy, resolved, maximum):
         if scoped != resolved:
             raise ToolFailure("read_file: source changed during observation")
         parent_before = os.fstat(parent)
-        descriptor = os.open(
-            name,
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
-            dir_fd=parent,
-        )
+        parent_id_before = file_identity(parent)
+        if IS_WINDOWS:
+            descriptor = open_nofollow(name, os.O_RDONLY, dir_fd=parent, share_for_replace=True)
+        else:
+            descriptor = os.open(
+                name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+                dir_fd=parent,
+            )
         try:
             before = os.fstat(descriptor)
+            id_before = file_identity(descriptor)
             if not stat.S_ISREG(before.st_mode):
                 raise ToolFailure("read_file: source is not a regular file")
             if before.st_size < 0:
@@ -838,15 +1096,37 @@ def _read_file_snapshot(policy, resolved, maximum):
                     collected.extend(chunk)
                 data = bytes(collected)
             after = os.fstat(descriptor)
-            if _read_stat_identity(before) != _read_stat_identity(after):
+            if (
+                _read_stat_identity(before) != _read_stat_identity(after)
+                or file_identity(descriptor) != id_before
+            ):
                 raise ToolFailure("read_file: source changed during observation")
             # Rewalk from the workspace, rather than trusting only the old
             # parent FD if its directory was renamed/replaced during the read.
             with policy.scoped_parent(resolved) as (current_parent, current_name, current_path):
                 parent_after = os.fstat(current_parent)
-                if (
+                if IS_WINDOWS:
+                    recheck_fd = open_nofollow(
+                        current_name, os.O_RDONLY, dir_fd=current_parent, share_for_replace=True
+                    )
+                    try:
+                        recheck_st = os.fstat(recheck_fd)
+                        recheck_id = file_identity(recheck_fd)
+                    finally:
+                        os.close(recheck_fd)
+                    if (
+                        current_path != resolved
+                        or current_name != name
+                        or parent_id_before != file_identity(current_parent)
+                        or recheck_id != id_before
+                        or recheck_st.st_size != before.st_size
+                        or recheck_st.st_mtime_ns != before.st_mtime_ns
+                    ):
+                        raise ToolFailure("read_file: source changed during observation")
+                elif (
                     current_path != resolved
                     or current_name != name
+                    or parent_id_before != file_identity(current_parent)
                     or (parent_before.st_dev, parent_before.st_ino)
                     != (parent_after.st_dev, parent_after.st_ino)
                     or _read_stat_identity(before)
@@ -899,19 +1179,18 @@ def run_write(
     # walks refuse symlink substitutions even after canonical policy checks.
     with policy.scoped_parent(resolved, create=True) as (parent_fd, name, _):
         temporary = ".kinaiya-" + secrets.token_hex(12)
-        descriptor = os.open(
-            temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd
+        descriptor = open_nofollow(
+            temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent_fd
         )
         try:
             with os.fdopen(descriptor, "wb") as stream:
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temporary, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-            os.fsync(parent_fd)
+            atomic_replace(temporary, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
         finally:
             try:
-                os.unlink(temporary, dir_fd=parent_fd)
+                unlink_nofollow(temporary, dir_fd=parent_fd)
             except FileNotFoundError:
                 pass
     evidence = file_evidence(resolved, data, objective_revision, f"wrote {resolved}")
@@ -923,7 +1202,7 @@ def _prune_walk(policy: ToolPolicy, dirpath: str, dirnames: list[str]) -> None:
     keep: list[str] = []
     for name in dirnames:
         full = Path(dirpath) / name
-        if full.is_symlink():
+        if is_reparse_point(full):
             continue
         try:
             resolved = full.resolve()
@@ -988,7 +1267,9 @@ def run_search(
                         continue
                     if policy.is_protected(resolved):
                         continue
-                    if full.is_symlink():
+                    if is_reparse_point(full):
+                        if IS_WINDOWS:
+                            continue
                         try:
                             full.resolve().relative_to(policy.workspace)
                         except (ValueError, OSError):
@@ -998,7 +1279,7 @@ def run_search(
             if len(hits) >= max_results:
                 break
             try:
-                if cand.is_symlink() and not cand.exists():
+                if is_reparse_point(cand) and (IS_WINDOWS or not cand.exists()):
                     continue
                 text = policy.read_bytes(cand, READ_LIMIT).decode("utf-8", errors="strict")
             except (OSError, UnicodeDecodeError, ValueError):

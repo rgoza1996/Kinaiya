@@ -15,6 +15,14 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from core.platform.fs import (
+    IS_WINDOWS,
+    file_identity,
+    has_reparse_point_ancestor,
+    is_reparse_point,
+    open_nofollow,
+    stat_nofollow,
+)
 from core.policy import PolicyDenied
 from core.policy.tool_admission import native_tool_admission
 from core.task_harness import json_bytes
@@ -58,10 +66,14 @@ def _opened(policy, path):
     candidate = Path(path)
     if not candidate.is_absolute():
         candidate = policy.workspace / candidate
-    if resolved != Path(os.path.abspath(candidate)):
+    if (
+        resolved != Path(os.path.abspath(candidate))
+        or is_reparse_point(candidate)
+        or has_reparse_point_ancestor(candidate)
+    ):
         raise ToolFailure("Program files cannot use symlink aliases")
     with policy.scoped_parent(path) as (parent, name, resolved):
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        fd = open_nofollow(name, os.O_RDONLY, dir_fd=parent, share_for_replace=True)
         try:
             before = os.fstat(fd)
             if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
@@ -75,6 +87,7 @@ def _read(policy, path, maximum):
     with _opened(policy, path) as (fd, _, before):
         if not 0 < before.st_size <= maximum:
             raise ToolFailure("Program file exceeds its complete-file bound")
+        id_before = file_identity(fd)
         chunks, size = [], 0
         while chunk := os.read(fd, min(65536, maximum + 1 - size)):
             chunks.append(chunk)
@@ -82,7 +95,11 @@ def _read(policy, path, maximum):
             if size > maximum:
                 break
         data = b"".join(chunks)
-        if len(data) != before.st_size or _identity(before) != _identity(os.fstat(fd)):
+        if (
+            len(data) != before.st_size
+            or _identity(before) != _identity(os.fstat(fd))
+            or id_before != file_identity(fd)
+        ):
             raise ToolFailure("Program file changed during its native snapshot")
         return data
 
@@ -112,12 +129,13 @@ async def run_task_program(runtime, rec, arguments):
     provider = runtime.provider_for(rec)
     info = runtime.provider_info_for(rec).model_copy(deep=True)
     snapshot = runtime.tool_snapshot(task)
-    argv = [
-        "/kinaiya-input"
-        if value == "{input}"
+    output_arg = (
+        str(policy.workspace / request.output_path)
+        if IS_WINDOWS
         else "/workspace/" + request.output_path
-        if value == "{output}"
-        else value
+    )
+    argv = [
+        "/kinaiya-input" if value == "{input}" else output_arg if value == "{output}" else value
         for value in request.argv
     ]
     command = task_program_command(request.interpreter, argv)
@@ -211,7 +229,7 @@ async def run_task_program(runtime, rec, arguments):
         raise PolicyDenied("Program output overlaps protected native state")
     with policy.scoped_parent(output_path, create=True) as (parent, name, _):
         try:
-            os.stat(name, dir_fd=parent, follow_symlinks=False)
+            stat_nofollow(name, dir_fd=parent)
         except FileNotFoundError:
             pass
         else:

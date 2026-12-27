@@ -7,12 +7,20 @@ these observations do not qualify a decoder, sandbox, model or public cleanup.
 
 import asyncio
 import errno
-import fcntl
 import json
 import os
 import sys
 
 import pytest
+
+if sys.platform == "win32":
+    pytest.skip(
+        "Linux memfd/fcntl/socketpair media process tests; see test_windows_phase2_*.py for Windows",
+        allow_module_level=True,
+    )
+
+import fcntl
+
 from media_process_helpers import (
     _PROGRAM as _PROGRAM,
 )

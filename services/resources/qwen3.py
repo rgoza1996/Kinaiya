@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 import stat
+import sys
 import tempfile
 import weakref
 from contextlib import aclosing, asynccontextmanager
@@ -17,6 +18,8 @@ from packages.providers.qwen3 import PUBLIC_ERROR_CODES, public_event
 from packages.providers.whistle_assets import outside_workspace
 from packages.resources.processes import WorkerSpec
 from services.resources.managed_text import ManagedTextBroker
+
+IS_WINDOWS = sys.platform == "win32"
 
 
 class ManagedQwen3Config(BaseModel):
@@ -32,7 +35,38 @@ class ManagedQwen3Config(BaseModel):
     request_timeout_s: float = Field(default=120, ge=1, le=900)
 
 
-def _snapshot(path, expected=None, *, complete=False, remove=False):
+def _snapshot(path, expected=None, *, complete=False, remove=False, allowed_sids=()):
+    if IS_WINDOWS:
+        from core.platform.fs import file_identity, is_reparse_point, open_dir_nofollow
+
+        if is_reparse_point(path):
+            raise ValueError("Invalid owned Qwen snapshot")
+        wire.verify_sandbox_acl(path, is_dir=True, allowed_sids=allowed_sids, label=str(path))
+        dir_fd = open_dir_nofollow(path)
+        try:
+            ident = file_identity(dir_fd)
+            ident_pair = (int(ident[0]), int.from_bytes(ident[1][:8], "little"))
+            if expected is not None and ident_pair != expected:
+                raise ValueError("Qwen snapshot incarnation changed")
+            names = set(os.listdir(path))
+            if not names <= set(wire.MANIFEST["assets"]) or (
+                complete and names != set(wire.MANIFEST["assets"])
+            ):
+                raise ValueError("Unexpected Qwen snapshot entry")
+            for name in names:
+                item_path = path / name
+                if is_reparse_point(item_path):
+                    raise ValueError("Invalid sealed Qwen snapshot entry")
+                wire.verify_sandbox_acl(
+                    item_path, is_dir=False, allowed_sids=allowed_sids, label=str(item_path)
+                )
+            if remove:
+                for name in names:
+                    (path / name).unlink()
+                path.rmdir()
+        finally:
+            os.close(dir_fd)
+        return ident_pair
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise ValueError("Invalid owned Qwen snapshot")
@@ -71,10 +105,20 @@ def _snapshot(path, expected=None, *, complete=False, remove=False):
 class Qwen3Endpoint:
     actual_ownership_supported = True
 
-    def __init__(self, directory, *, max_input_tokens=2048, max_new_tokens=128):
+    def __init__(
+        self,
+        directory,
+        *,
+        max_input_tokens=2048,
+        max_new_tokens=128,
+        appcontainer_sid: bytes | None = None,
+    ):
         from packages.contracts.operation_ownership import StreamClosures
 
-        self.directory = wire.private_directory(directory)
+        allowed = (appcontainer_sid,) if appcontainer_sid is not None else ()
+        self.directory = wire.private_directory(directory, allowed_sids=allowed)
+        self.appcontainer_sid = appcontainer_sid
+        self._allowed_sids = allowed
         self.limits = wire.validate_limits(max_input_tokens, max_new_tokens)
         self.ready = None
         self.bindings = weakref.WeakKeyDictionary()
@@ -111,6 +155,22 @@ class Qwen3Endpoint:
 
     @asynccontextmanager
     async def connection(self, pid):
+        if IS_WINDOWS:
+            from packages.providers.whistle_ipc import (
+                Win32PipeStream,
+                connect_owner_named_pipe,
+                pipe_name_client,
+            )
+
+            pipe_name = pipe_name_client(pid, self.appcontainer_sid, "kinaiya-qwen3")
+            handle = await asyncio.to_thread(connect_owner_named_pipe, pipe_name, pid)
+            stream = Win32PipeStream(handle)
+            try:
+                yield stream, stream
+            finally:
+                if not await self.stream_closes.close(stream, timeout=0.5):
+                    raise TimeoutError
+            return
         reader, writer = await asyncio.open_unix_connection(
             str(wire.socket_path(self.directory, pid))
         )
@@ -148,6 +208,18 @@ class Qwen3Endpoint:
                 )
             if process.returncode is not None:
                 return False
+            if IS_WINDOWS:
+                wire.private_directory(self.directory, allowed_sids=self._allowed_sids)
+                snapshot = _snapshot(
+                    wire.snapshot_path(self.directory, process.pid),
+                    complete=True,
+                    allowed_sids=self._allowed_sids,
+                )
+                previous = self.ready
+                if previous is not None and previous[:2] != (process.pid, incarnation):
+                    self.forget(*previous[:2])
+                self.ready = (process.pid, incarnation, 0, 0, *snapshot)
+                return True
             sock = wire.socket_path(self.directory, process.pid).lstat()
             if not stat.S_ISSOCK(sock.st_mode) or sock.st_uid != os.geteuid():
                 return False
@@ -219,24 +291,26 @@ class Qwen3Endpoint:
             wire.snapshot_path(self.directory, pid),
         )
         try:
-            _snapshot(snapshot, current[4:])
+            _snapshot(snapshot, current[4:], allowed_sids=self._allowed_sids)
         except FileNotFoundError:
             pass
+        if not IS_WINDOWS:
+            try:
+                row = path.lstat()
+                if (
+                    not stat.S_ISSOCK(row.st_mode)
+                    or row.st_uid != os.geteuid()
+                    or (row.st_dev, row.st_ino) != current[2:4]
+                ):
+                    raise ValueError("Qwen socket incarnation changed")
+            except FileNotFoundError:
+                pass
         try:
-            row = path.lstat()
-            if (
-                not stat.S_ISSOCK(row.st_mode)
-                or row.st_uid != os.geteuid()
-                or (row.st_dev, row.st_ino) != current[2:4]
-            ):
-                raise ValueError("Qwen socket incarnation changed")
+            _snapshot(snapshot, current[4:], remove=True, allowed_sids=self._allowed_sids)
         except FileNotFoundError:
             pass
-        try:
-            _snapshot(snapshot, current[4:], remove=True)
-        except FileNotFoundError:
-            pass
-        path.unlink(missing_ok=True)
+        if not IS_WINDOWS:
+            path.unlink(missing_ok=True)
         self.ready = None
 
     def close(self):
@@ -245,6 +319,12 @@ class Qwen3Endpoint:
         if len(entries) > 128:
             raise ValueError("Qwen IPC cleanup exceeds its entry bound")
         for path in entries:
+            if IS_WINDOWS:
+                if re.fullmatch(r"model-[1-9][0-9]*", path.name):
+                    _snapshot(path, remove=True, allowed_sids=self._allowed_sids)
+                else:
+                    raise ValueError("Unexpected Qwen IPC directory entry")
+                continue
             row = path.lstat()
             if (
                 re.fullmatch(r"[1-9][0-9]*\.sock", path.name)
@@ -276,13 +356,33 @@ def validate_qwen3_inputs(settings, workspace):
 
 def qwen3_worker(settings, root, workspace):
     validate_qwen3_inputs(settings, workspace)
-    directory = Path(tempfile.mkdtemp(prefix="kinaiya-qwen3-", dir="/tmp"))
+    if IS_WINDOWS:
+        from core.platform import win32_sandbox as ws
+        from core.platform.security import current_user_sid, ensure_owner_dir
+
+        directory = Path(tempfile.mkdtemp(prefix="kinaiya-qwen3-"))
+        ensure_owner_dir(directory)
+        ws._grant_sid_access(
+            directory,
+            current_user_sid(),
+            0x001F01FF,
+            is_dir=True,
+            inherit=True,
+            fail_if_unwritable=True,
+        )
+        profile_name = f"Kinaiya.PureSandbox.{ws.layout_id_for(root)}"
+        ac_sid = ws._ensure_profile(profile_name, "Kinaiya Qwen3 LPAC")
+    else:
+        directory = Path(tempfile.mkdtemp(prefix="kinaiya-qwen3-", dir="/tmp"))
+        profile_name = None
+        ac_sid = None
     try:
         outside_workspace(directory, workspace)
         endpoint = Qwen3Endpoint(
             directory,
             max_input_tokens=settings.max_input_tokens,
             max_new_tokens=settings.max_new_tokens,
+            appcontainer_sid=ac_sid,
         )
         spec = WorkerSpec(
             id="qwen3",
@@ -315,6 +415,10 @@ def qwen3_worker(settings, root, workspace):
                 "TRANSFORMERS_OFFLINE": "1",
                 "TOKENIZERS_PARALLELISM": "false",
             },
+            sandbox_profile=profile_name,
+            sandbox_ro_dirs=(Path(root), Path(settings.model_dir)) if IS_WINDOWS else (),
+            sandbox_rw_dirs=(directory,) if IS_WINDOWS else (),
+            sandbox_memory_bytes=settings.memory_bytes if IS_WINDOWS else None,
         )
         return spec, endpoint
     except BaseException:

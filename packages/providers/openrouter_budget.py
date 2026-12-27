@@ -7,12 +7,23 @@ cancelled/uncertain calls. This is a local estimate, never provider billing.
 import json
 import os
 import re
-import stat
+import sys
 import uuid
 from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from core.platform.fs import (
+    atomic_replace,
+    file_identity,
+    fsync_dir,
+    has_reparse_point_ancestor,
+    open_dir_nofollow,
+    open_nofollow,
+    unlink_nofollow,
+)
+from core.platform.locking import lock_fd, unlock_fd
+from core.platform.security import ensure_owner_dir, harden_owner_only, verify_owner_only
 from packages.providers.speech import SpeechProviderError
 
 MODEL = "hexgrad/kokoro-82m"
@@ -22,15 +33,8 @@ MAX_LEDGER = 2_000_000
 
 
 def _private(fd):
-    info = os.fstat(fd)
-    if (
-        not stat.S_ISREG(info.st_mode)
-        or info.st_uid != os.geteuid()
-        or info.st_nlink != 1
-        or info.st_mode & 0o077
-    ):
-        raise ValueError("Unsafe speech budget file")
-    return info
+    verify_owner_only(fd, is_dir=False, label="Speech budget file")
+    return os.fstat(fd)
 
 
 class CharacterBudget:
@@ -56,40 +60,61 @@ class CharacterBudget:
 
     @contextmanager
     def _locked(self):
-        # Optional Linux host capability, imported only for the selected profile.
-        import fcntl
-
-        directory = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        try:
-            # Walk every component without following aliases. Bind all subsequent
-            # operations to this directory, including atomic replacement.
-            for part in self.path.parent.parts[1:]:
-                child = os.open(
-                    part,
-                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
-                    dir_fd=directory,
-                )
+        if sys.platform == "win32":
+            if has_reparse_point_ancestor(self.path.parent):
+                raise OSError("Unsafe speech budget ancestor")
+            if not os.path.lexists(self.path.parent):
+                raise FileNotFoundError(self.path.parent)
+            ensure_owner_dir(self.path.parent, inherit_children=True)
+            directory = open_dir_nofollow(self.path.parent)
+        else:
+            directory = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                for part in self.path.parent.parts[1:]:
+                    child = os.open(
+                        part,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                        dir_fd=directory,
+                    )
+                    os.close(directory)
+                    directory = child
+            except BaseException:
                 os.close(directory)
-                directory = child
-            parent = os.fstat(directory)
-            identity = (parent.st_dev, parent.st_ino)
-            if (
-                parent.st_uid != os.geteuid()
-                or parent.st_mode & 0o077
-                or self._directory_identity not in (None, identity)
-            ):
+                raise
+        try:
+            verify_owner_only(directory, is_dir=True, label="Speech budget directory")
+            identity = file_identity(directory)
+            if self._directory_identity not in (None, identity):
                 raise ValueError("Unsafe or replaced speech budget directory")
             self._directory_identity = identity
-            fd = os.open(
-                self.path.name + ".lock",
-                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
-                0o600,
-                dir_fd=directory,
-            )
+            created = False
             try:
+                fd = open_nofollow(
+                    self.path.name + ".lock",
+                    os.O_RDWR | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                    dir_fd=directory,
+                )
+                created = True
+            except FileExistsError:
+                fd = open_nofollow(
+                    self.path.name + ".lock",
+                    os.O_RDWR,
+                    0o600,
+                    dir_fd=directory,
+                )
+            try:
+                if created:
+                    harden_owner_only(fd, is_dir=False)
                 _private(fd)
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                yield directory
+                lock_fd(fd, exclusive=True, nonblocking=True)
+                try:
+                    yield directory
+                finally:
+                    try:
+                        unlock_fd(fd)
+                    except OSError:
+                        pass
             finally:
                 os.close(fd)
         finally:
@@ -97,10 +122,11 @@ class CharacterBudget:
 
     def _read(self, directory):
         try:
-            fd = os.open(
+            fd = open_nofollow(
                 self.path.name,
-                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                os.O_RDONLY,
                 dir_fd=directory,
+                share_for_replace=True,
             )
         except FileNotFoundError:
             if self.require_existing:
@@ -170,19 +196,18 @@ class CharacterBudget:
         if len(raw) > MAX_LEDGER:
             raise ValueError("Speech budget capacity exhausted")
         name = ".speech-budget-" + uuid.uuid4().hex
-        fd = os.open(
-            name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600, dir_fd=directory
-        )
+        fd = open_nofollow(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
         try:
+            harden_owner_only(fd, is_dir=False)
             with os.fdopen(fd, "wb") as stream:
                 stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(name, self.path.name, src_dir_fd=directory, dst_dir_fd=directory)
-            os.fsync(directory)
+            atomic_replace(name, self.path.name, src_dir_fd=directory, dst_dir_fd=directory)
+            fsync_dir(directory)
         finally:
             try:
-                os.unlink(name, dir_fd=directory)
+                unlink_nofollow(name, dir_fd=directory)
             except FileNotFoundError:
                 pass
 

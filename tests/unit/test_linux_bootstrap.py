@@ -1,11 +1,17 @@
 """Exercise the standalone downloadable shell bootstrap without remote requests."""
 
 import io
+import sys
 from pathlib import Path
 from types import ModuleType
 from urllib.error import HTTPError
 
 import pytest
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Linux install.sh bootstrap tests; see test_windows_lifecycle.py for Windows",
+)
 
 
 @pytest.fixture

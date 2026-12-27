@@ -8,7 +8,7 @@ import 'storage.dart';
 import 'storage_stub.dart' as fallback;
 
 PresentationStorage createPresentationStorage() =>
-    Platform.isAndroid || Platform.isIOS
+    Platform.isAndroid || Platform.isIOS || Platform.isWindows
     ? NativePresentationStorage()
     : fallback.createPresentationStorage();
 

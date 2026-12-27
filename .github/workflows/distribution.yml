@@ -70,8 +70,166 @@ jobs:
           RELEASE_PUBLISH_ENABLED: ${{ vars.RELEASE_PUBLISH_ENABLED }}
         run: python -m scripts.release_gate --event "$GITHUB_EVENT_PATH" --output "$GITHUB_OUTPUT"
 
-  build:
+  windows-desktop:
     needs: prepare
+    if: needs.prepare.outputs.skip_unchanged != 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+      CHANNEL: ${{ needs.prepare.outputs.channel }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+      FLUTTER_SUPPRESS_ANALYTICS: 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Build and test native Windows setup and runner C++ suites
+        shell: pwsh
+        run: |
+          $setupBuildDir = Join-Path $env:RUNNER_TEMP "kinaiya-dist-setup"
+          cmake -S native/windows -B $setupBuildDir -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build $setupBuildDir --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir $setupBuildDir -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cppBuildDir = Join-Path $env:RUNNER_TEMP "kinaiya-dist-cpp-tests"
+          cmake -S apps/kinaiya_flutter/windows/tests -B $cppBuildDir -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build $cppBuildDir --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir $cppBuildDir -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install pinned official Flutter SDK
+        shell: pwsh
+        run: |
+          $flutterDir = Join-Path $env:RUNNER_TEMP "flutter"
+          git init $flutterDir
+          git -C $flutterDir remote add origin https://github.com/flutter/flutter.git
+          git -C $flutterDir fetch --depth=1 origin refs/tags/3.47.8:refs/tags/3.47.8
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rev = (git -C $flutterDir rev-parse refs/tags/3.47.8).Trim()
+          if ($rev -ne '737ba8f885dc774b53b442759999a312c9461e4e') { throw "Unexpected Flutter commit: $rev" }
+          git -C $flutterDir checkout --detach 737ba8f885dc774b53b442759999a312c9461e4e
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "$flutterDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$flutterDir\bin\flutter.bat" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Analyze, test, and build Windows desktop client
+        working-directory: apps/kinaiya_flutter
+        shell: pwsh
+        run: |
+          flutter pub get --enforce-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          flutter analyze
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          flutter test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          flutter build windows --release `
+            --dart-define="KINAIYA_VERSION=$env:VERSION" `
+            --dart-define="KINAIYA_CHANNEL=$env:CHANNEL" `
+            --dart-define="KINAIYA_BUILD_NUMBER=$env:BUILD_NUMBER" `
+            --dart-define="KINAIYA_SOURCE_SHA=$env:SOURCE_SHA"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Stage Windows setup executable and deterministic desktop bundle
+        shell: pwsh
+        run: |
+          @'
+          import json
+          import os
+          import shutil
+          import zipfile
+          from pathlib import Path
+          from packages.distribution.releases import validate_identity
+
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+          stage = runner_temp / "windows-desktop"
+          stage.mkdir(parents=True, exist_ok=True)
+
+          setup_build = runner_temp / "kinaiya-dist-setup"
+          setup_candidates = [
+              setup_build / "Release" / "kinaiya-setup.exe",
+              setup_build / "kinaiya-setup.exe",
+          ]
+          setup_exe = next((p for p in setup_candidates if p.is_file()), None)
+          assert setup_exe is not None, f"Missing kinaiya-setup.exe under {setup_build}"
+          shutil.copy2(setup_exe, stage / "kinaiya-setup.exe")
+
+          launcher_candidates = [
+              setup_build / "Release" / "kinaiya-desktop.exe",
+              setup_build / "kinaiya-desktop.exe",
+          ]
+          launcher_exe = next((p for p in launcher_candidates if p.is_file()), None)
+          assert launcher_exe is not None, f"Missing kinaiya-desktop.exe under {setup_build}"
+          shutil.copy2(launcher_exe, stage / "kinaiya-desktop.exe")
+
+          channel = os.environ["CHANNEL"]
+          version = os.environ["VERSION"]
+          build_number = int(os.environ["BUILD_NUMBER"])
+          source_sha = os.environ["SOURCE_SHA"]
+          identity = validate_identity(
+              {
+                  "schema_version": 1,
+                  "channel": channel,
+                  "version": version if channel == "stable" else f"{version}-nightly.{build_number}+{source_sha[:12]}",
+                  "build_number": build_number,
+                  "source_sha": source_sha,
+                  "protocol_min": 1,
+                  "protocol_max": 1,
+                  "state_schema": 1,
+                  "min_updater": 1,
+              }
+          )
+          identity_bytes = (json.dumps(identity, sort_keys=True, indent=2) + "\n").encode("utf-8")
+          (stage / "release-identity.json").write_bytes(identity_bytes)
+
+          release_dir = Path("apps/kinaiya_flutter/build/windows/x64/runner/Release")
+          assert release_dir.is_dir(), f"Missing Flutter Windows Release dir: {release_dir}"
+          entries: dict[str, bytes] = {}
+          for path in sorted(release_dir.rglob("*")):
+              assert not path.is_symlink(), f"Unexpected symlink in desktop build: {path}"
+              if path.is_dir():
+                  continue
+              rel = path.relative_to(release_dir).as_posix()
+              entries[rel] = path.read_bytes()
+          entries["kinaiya-desktop.exe"] = launcher_exe.read_bytes()
+          entries["release-identity.json"] = identity_bytes
+          for required in (
+              "kinaiya_flutter.exe",
+              "kinaiya-desktop.exe",
+              "flutter_windows.dll",
+              "data/icudtl.dat",
+              "data/app.so",
+          ):
+              assert required in entries, f"Missing required desktop binary: {required}"
+
+          zip_path = stage / "windows-desktop.zip"
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for rel in sorted(entries):
+                  zi = zipfile.ZipInfo(rel, date_time=(1980, 1, 1, 0, 0, 0))
+                  zi.compress_type = zipfile.ZIP_DEFLATED
+                  zi.external_attr = 0o100644 << 16
+                  zf.writestr(zi, entries[rel])
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Retain Windows desktop candidates
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-desktop-${{ needs.prepare.outputs.tag }}
+          path: ${{ runner.temp }}/windows-desktop/*
+          if-no-files-found: error
+          retention-days: 30
+
+  build:
+    needs: [prepare, windows-desktop]
     if: needs.prepare.outputs.skip_unchanged != 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
@@ -111,10 +269,14 @@ jobs:
           flutter analyze
           flutter test
           flutter build web --release --no-web-resources-cdn --dart-define="KINAIYA_VERSION=$VERSION" --dart-define="KINAIYA_CHANNEL=$CHANNEL" --dart-define="KINAIYA_BUILD_NUMBER=$BUILD_NUMBER" --dart-define="KINAIYA_SOURCE_SHA=$SOURCE_SHA"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-desktop-${{ needs.prepare.outputs.tag }}
+          path: ${{ runner.temp }}/windows-desktop
       - name: Bundle twice and compare deterministic bytes
         run: |
-          python -m scripts.build_release --output dist --channel "$CHANNEL" --version "$VERSION" --build-number "$BUILD_NUMBER" --source-sha "$SOURCE_SHA" --web-dir apps/kinaiya_flutter/build/web --web-source-sha "$SOURCE_SHA"
-          python -m scripts.build_release --output "$RUNNER_TEMP/repro" --channel "$CHANNEL" --version "$VERSION" --build-number "$BUILD_NUMBER" --source-sha "$SOURCE_SHA" --web-dir apps/kinaiya_flutter/build/web --web-source-sha "$SOURCE_SHA"
+          python -m scripts.build_release --output dist --channel "$CHANNEL" --version "$VERSION" --build-number "$BUILD_NUMBER" --source-sha "$SOURCE_SHA" --web-dir apps/kinaiya_flutter/build/web --web-source-sha "$SOURCE_SHA" --windows-setup-exe "$RUNNER_TEMP/windows-desktop/kinaiya-setup.exe" --windows-desktop-zip "$RUNNER_TEMP/windows-desktop/windows-desktop.zip" --windows-source-sha "$SOURCE_SHA"
+          python -m scripts.build_release --output "$RUNNER_TEMP/repro" --channel "$CHANNEL" --version "$VERSION" --build-number "$BUILD_NUMBER" --source-sha "$SOURCE_SHA" --web-dir apps/kinaiya_flutter/build/web --web-source-sha "$SOURCE_SHA" --windows-setup-exe "$RUNNER_TEMP/windows-desktop/kinaiya-setup.exe" --windows-desktop-zip "$RUNNER_TEMP/windows-desktop/windows-desktop.zip" --windows-source-sha "$SOURCE_SHA"
           diff --recursive dist "$RUNNER_TEMP/repro"
           python -m scripts.build_release --validate dist
           python - <<'PY'
@@ -123,8 +285,10 @@ jobs:
           from packages.distribution.releases import select_artifact
           data = validate_bundle('dist')
           select_artifact(data, 'web', 'any')
+          select_artifact(data, 'windows', 'x86_64', role='setup')
+          select_artifact(data, 'windows', 'x86_64', role='desktop')
           notes = f"# Kinaiya {data['version']} ({data['channel']})\n\nSource: `{data['source_sha']}`; build {data['build_number']}.\n\n"
-          notes += 'Experimental Linux source/runtime-lock and matching web assets. Mobile client files, when present, are listed below and in mobile-manifest.json; there is no Play Store, App Store or TestFlight distribution. Voice/calling/provider and production qualification remain separate gates; this does not close #11 or #13. See docs/releases.md and docs/mobile-distribution.md for compatibility, trust, recovery and blocked platform acceptance.\n'
+          notes += 'Experimental Linux source/runtime-lock, matching web assets, and Windows 11 (`x86_64`) native setup (`kinaiya-setup.exe`) and desktop client (`kinaiya_flutter.exe`) assets. Mobile client files, when present, are listed below and in mobile-manifest.json; there is no Play Store, App Store or TestFlight distribution. Voice/calling/provider and clean-device physical qualification remain separate gates; this does not close #11 or #13. See docs/releases.md, docs/windows-installation.md, and docs/mobile-distribution.md for compatibility, trust, recovery and blocked platform acceptance.\n'
           Path('dist/release-notes.md').write_text(notes, encoding='utf-8')
           PY
       - name: Retain nonpublishing validation or release candidate
@@ -355,6 +519,8 @@ jobs:
           assert data['channel'] == os.environ['CHANNEL']
           assert release_tag(data) == os.environ['TAG']
           select_artifact(data, 'web', 'any')
+          select_artifact(data, 'windows', 'x86_64', role='setup')
+          select_artifact(data, 'windows', 'x86_64', role='desktop')
           PY
       - name: Attest complete bundle
         uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2

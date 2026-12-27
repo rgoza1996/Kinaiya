@@ -6,10 +6,10 @@ import hashlib
 import json
 import re
 import shlex
-import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
 
+from core.platform.storage import open_protected_sqlite
 from packages.commands.task_intents import (
     MAX_FROZEN_BYTES,
     MAX_FROZEN_COMMANDS,
@@ -87,12 +87,12 @@ class Registry:
         self._skill_commands = []
         self._skill_targets = {}
         self._skills_truncated = False
-        if path:
-            path = Path(path)
-            path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(path) if path else ":memory:")
-        if path:
-            path.chmod(0o600)
+        db_path = Path(path) if path else None
+        self.db = open_protected_sqlite(
+            db_path,
+            None,
+            allow_existing_umask_upgrade=True,
+        )
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS commands (session TEXT, key TEXT, digest TEXT, result TEXT, "
             "PRIMARY KEY(session,key))"

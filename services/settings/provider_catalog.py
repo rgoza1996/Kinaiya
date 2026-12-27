@@ -10,11 +10,8 @@ import hashlib
 import hmac
 import json
 import math
-import os
 import re
 import secrets
-import sqlite3
-import stat
 import unicodedata
 from pathlib import Path
 from typing import Annotated, Literal
@@ -30,6 +27,7 @@ from pydantic import (
     model_validator,
 )
 
+from core.platform.storage import open_protected_sqlite
 from services.settings.credentials import CredentialVault, valid_key
 
 MAX_REVISION = 9_007_199_254_740_990
@@ -532,45 +530,7 @@ def _stored_receipt(value, key):
 
 
 def _storage(path, workspace, *, report_created=False):
-    path = Path(os.path.abspath(path))
-    if path != path.resolve() or path.is_relative_to(Path(workspace).resolve()):
-        raise ValueError("Provider storage must be outside the worker workspace without aliases")
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    parent = path.parent.stat()
-    if parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
-        raise ValueError("Provider storage directory must be owner controlled")
-    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
-    created = False
-    if report_created:
-        try:
-            fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
-            created = True
-        except FileExistsError:
-            # An existing empty file is not proof that its native state never
-            # existed. This open must not recreate a concurrently removed file.
-            fd = os.open(path, flags)
-    else:
-        fd = os.open(path, flags | os.O_CREAT, 0o600)
-    try:
-        info = os.fstat(fd)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.geteuid()
-            or info.st_nlink != 1
-            or info.st_mode & 0o077
-        ):
-            raise ValueError("Provider storage must be an owner-only regular file")
-        db = sqlite3.connect(str(path))
-        try:
-            actual = path.stat(follow_symlinks=False)
-            if (actual.st_dev, actual.st_ino) != (info.st_dev, info.st_ino):
-                raise ValueError("Provider storage identity changed")
-        except BaseException:
-            db.close()
-            raise
-        return (db, created) if report_created else db
-    finally:
-        os.close(fd)
+    return open_protected_sqlite(path, workspace, report_created=report_created)
 
 
 class ProviderCatalog:

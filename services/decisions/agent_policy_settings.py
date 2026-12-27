@@ -1,14 +1,20 @@
 """Protected next-launch settings for the independent Agent advice policy."""
 
-import fcntl
 import os
 import re
 import secrets
 import sqlite3
-import stat
 from contextlib import contextmanager
 from pathlib import Path
 
+from core.platform.fs import file_identity, is_reparse_point, open_nofollow
+from core.platform.security import verify_owner_only
+from core.platform.storage import (
+    acquire_sqlite_owner_lock,
+    locked_storage_dir,
+    open_protected_sqlite,
+    release_sqlite_owner_lock,
+)
 from packages.contracts.agent_advice import encoded
 from packages.contracts.agent_control import agent_control_json
 from packages.contracts.decisions_consumers import (
@@ -47,22 +53,25 @@ class AgentPolicySettingsConflict(ValueError):
         super().__init__("Agent advice policy revision or original request changed")
 
 
-def _identity(path, fd):
-    retained = os.fstat(fd)
-    actual = path.stat(follow_symlinks=False)
-    parent = path.parent.stat(follow_symlinks=False)
-    if (
-        not stat.S_ISDIR(parent.st_mode)
-        or parent.st_uid != os.geteuid()
-        or parent.st_mode & 0o022
-        or (actual.st_dev, actual.st_ino) != (retained.st_dev, retained.st_ino)
-        or not stat.S_ISREG(actual.st_mode)
-        or actual.st_uid != os.geteuid()
-        or actual.st_nlink != 1
-        or actual.st_mode & 0o077
-        or actual.st_size > 64 * 1024 * 1024
-    ):
-        raise AgentPolicySettingsUnavailable
+def _identity(path, expected_id):
+    try:
+        if is_reparse_point(path) or is_reparse_point(path.parent):
+            raise AgentPolicySettingsUnavailable
+        verify_owner_only(path.parent, is_dir=True, label=str(path.parent))
+        fd = open_nofollow(path, os.O_RDONLY, share_for_replace=True)
+        try:
+            verify_owner_only(fd, is_dir=False, label=str(path))
+            st = os.fstat(fd)
+            if st.st_size > 64 * 1024 * 1024:
+                raise AgentPolicySettingsUnavailable
+            actual_id = file_identity(fd)
+            if expected_id is not None and actual_id != expected_id:
+                raise AgentPolicySettingsUnavailable
+            return actual_id
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        raise AgentPolicySettingsUnavailable from None
 
 
 def _state(db):
@@ -144,48 +153,18 @@ def _receipt(db, column, value, backend):
 def _connect(path, workspace, *, writable):
     if path != path.resolve() or path.is_relative_to(Path(workspace).resolve()):
         raise AgentPolicySettingsUnavailable
-    if writable:
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    flags = (os.O_RDWR if writable else os.O_RDONLY) | os.O_NOFOLLOW | os.O_CLOEXEC
-    db = fd = None
+    if not writable and (not os.path.lexists(path.parent) or not os.path.lexists(path)):
+        return None
+    db = lock_fd_val = None
     try:
-        try:
-            directory = os.open(
-                path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
-            )
-        except FileNotFoundError:
-            if writable:
-                raise
-            return None
-        try:
-            info = os.fstat(directory)
-            if info.st_uid != os.geteuid() or info.st_mode & 0o022:
-                raise AgentPolicySettingsUnavailable
-            # Serialize first-writer publication for this owner. A reader of
-            # an existing but uninitialized store must refuse the optional route.
-            if writable:
-                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            created = False
-            if writable:
-                try:
-                    fd = os.open(path.name, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
-                    created = True
-                except FileExistsError:
-                    pass
-            if fd is None:
-                try:
-                    fd = os.open(path.name, flags, dir_fd=directory)
-                except FileNotFoundError:
-                    if writable:
-                        raise
-                    return None
-            _identity(path, fd)
-            if writable:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            mode = "rw" if writable else "ro"
-            db = sqlite3.connect(f"file:/proc/self/fd/{fd}?mode={mode}", uri=True, timeout=0.5)
-            db.execute("PRAGMA trusted_schema=OFF")
-            if writable:
+        if writable:
+            with locked_storage_dir(path, workspace=workspace, timeout_s=0.5):
+                db, created = open_protected_sqlite(
+                    path, workspace, report_created=True, timeout=0.5
+                )
+                lock_fd_val = acquire_sqlite_owner_lock(path)
+                file_id = _identity(path, None)
+                db.execute("PRAGMA trusted_schema=OFF")
                 db.execute("PRAGMA synchronous=FULL")
                 db.execute("BEGIN IMMEDIATE")
                 if created:
@@ -197,23 +176,25 @@ def _connect(path, workspace, *, writable):
                     )
                     db.execute("PRAGMA user_version=1")
                 startup = _state(db)
-                _identity(path, fd)
+                _identity(path, file_id)
                 db.commit()
-            else:
-                db.execute("PRAGMA query_only=ON")
-                db.execute("BEGIN")
-                startup = _state(db)
-                _identity(path, fd)
-            return db, fd, startup
-        finally:
-            os.close(directory)
+                return db, lock_fd_val, file_id, startup
+        else:
+            db = open_protected_sqlite(path, workspace, readonly=True, timeout=0.5)
+            file_id = _identity(path, None)
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            startup = _state(db)
+            _identity(path, file_id)
+            return db, None, file_id, startup
     except BaseException:
         try:
             if db is not None:
                 db.close()
         finally:
-            if fd is not None:
-                os.close(fd)
+            if lock_fd_val is not None:
+                release_sqlite_owner_lock(lock_fd_val)
         raise
 
 
@@ -226,14 +207,15 @@ def read_agent_policy_selection(path, workspace):
         raise AgentPolicySettingsUnavailable from None
     if opened is None:
         return HOST_POLICY
-    db, fd, (_, _, selection) = opened
+    db, lock_fd_val, _, (_, _, selection) = opened
     try:
         return selection
     finally:
         try:
             db.close()
         finally:
-            os.close(fd)
+            if lock_fd_val is not None:
+                release_sqlite_owner_lock(lock_fd_val)
 
 
 class AgentPolicySettings:
@@ -244,7 +226,7 @@ class AgentPolicySettings:
         self.instance = secrets.token_hex(16)
         self.closed = self.failed = False
         try:
-            self.db, self.fd, (self.backend, _, self.startup_selection) = _connect(
+            self.db, self.fd, self._file_id, (self.backend, _, self.startup_selection) = _connect(
                 self.path, workspace, writable=True
             )
         except (OSError, ValueError, sqlite3.Error):
@@ -255,13 +237,13 @@ class AgentPolicySettings:
         if self.closed or self.failed:
             raise AgentPolicySettingsUnavailable
         try:
-            _identity(self.path, self.fd)
+            _identity(self.path, self._file_id)
             self.db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             state = _state(self.db)
             if state[0] != self.backend:
                 raise AgentPolicySettingsUnavailable
             yield state[1:]
-            _identity(self.path, self.fd)
+            _identity(self.path, self._file_id)
             self.db.commit()
         except (OSError, sqlite3.Error, AgentPolicySettingsUnavailable):
             self.failed = True
@@ -350,4 +332,4 @@ class AgentPolicySettings:
         try:
             self.db.close()
         finally:
-            os.close(self.fd)
+            release_sqlite_owner_lock(self.fd)

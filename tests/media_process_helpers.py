@@ -5,7 +5,6 @@ Session authority, Segment budget, qualified runtime or public cleanup proof.
 """
 
 import asyncio
-import fcntl
 import hashlib
 import json
 import os
@@ -15,6 +14,15 @@ import sys
 from pathlib import Path
 
 import pytest
+
+if sys.platform == "win32":
+    pytest.skip(
+        "Linux memfd/fcntl/socketpair media child fixtures; see test_windows_phase2_*.py for Windows",
+        allow_module_level=True,
+    )
+
+import fcntl
+
 from native_startup_observers import observe_media_commands
 
 from packages.contracts import media

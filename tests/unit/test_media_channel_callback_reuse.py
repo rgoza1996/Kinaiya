@@ -5,11 +5,20 @@ observed. A's production implementation remains unread during authorship.
 """
 
 import asyncio
-import fcntl
 import os
 import socket
+import sys
 
 import pytest
+
+if sys.platform == "win32":
+    pytest.skip(
+        "Linux fcntl/socketpair media callback tests; see test_windows_phase2_media.py for Windows",
+        allow_module_level=True,
+    )
+
+import fcntl
+
 from test_media_processes import _WAIT, _binding, _Harness, _line
 
 

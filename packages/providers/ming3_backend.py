@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from core.platform.fs import is_reparse_point, open_dir_nofollow, open_nofollow
 from packages.providers.tts_backends import AudioWaveform, TTSBackendError
 
 _MANIFEST_PATH = Path(__file__).with_name("ming3_manifest.json")
@@ -45,13 +46,10 @@ class SynthesisCancelled(TTSBackendError):
 
 
 def _open_nofollow(path: Path) -> int:
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
     try:
-        fd = os.open(path, flags)
+        fd = open_nofollow(path, os.O_RDONLY, share_for_replace=True)
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
+        if exc.errno == getattr(errno, "ELOOP", 40) or is_reparse_point(path):
             raise ValueError("Ming 3 Tiny asset path cannot be a symlink") from exc
         raise ValueError("Ming 3 Tiny asset is missing or unreadable") from exc
     info = os.fstat(fd)
@@ -66,17 +64,14 @@ def _open_directory_nofollow(path: Path) -> int:
         st = path.lstat()
     except OSError as exc:
         raise ValueError("Ming 3 Tiny model directory does not exist") from exc
-    if stat.S_ISLNK(st.st_mode):
+    if is_reparse_point(path):
         raise ValueError("Ming 3 Tiny model directory cannot be a symlink")
     if not stat.S_ISDIR(st.st_mode):
         raise ValueError("Ming 3 Tiny model directory is not a directory")
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_DIRECTORY", 0)
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
     try:
-        fd = os.open(path, flags)
+        fd = open_dir_nofollow(path)
     except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+        if exc.errno in (getattr(errno, "ELOOP", 40), getattr(errno, "ENOTDIR", 20)):
             raise ValueError("Ming 3 Tiny model directory cannot be a symlink") from exc
         raise ValueError("Ming 3 Tiny model directory does not exist") from exc
     info = os.fstat(fd)

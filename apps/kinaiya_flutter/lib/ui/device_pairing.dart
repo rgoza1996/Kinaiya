@@ -178,8 +178,8 @@ class _OwnerDevicesDialogState extends State<OwnerDevicesDialog> {
     final code = _code, devices = _devices;
     return AlertDialog(
       title: const Text('Paired devices'),
-      content: SizedBox(
-        width: 420,
+      content: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 420),
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,

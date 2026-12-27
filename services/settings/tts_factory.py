@@ -2,10 +2,11 @@
 
 import json
 import os
-import stat
 from dataclasses import dataclass
 from pathlib import Path
 
+from core.platform.fs import open_dir_nofollow, open_nofollow
+from core.platform.security import verify_owner_only
 from packages.contracts.models import CatalogModelBinding
 from packages.providers.openrouter_budget import CharacterBudget
 from services.settings.provider_catalog import OpenRouterTTSProfile
@@ -22,27 +23,12 @@ class TTSBudgetPolicy:
         path = Path(os.path.abspath(self.path))
         if path != path.resolve() or path.is_relative_to(self.workspace.resolve()):
             raise ValueError("Retained speech budget is unavailable")
-        directory = os.open(
-            path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-        )
+        directory = open_dir_nofollow(path.parent)
         try:
-            parent = os.fstat(directory)
-            if parent.st_uid != os.geteuid() or parent.st_mode & 0o077:
-                raise ValueError("Retained speech budget is unavailable")
-            fd = os.open(
-                path.name,
-                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-                dir_fd=directory,
-            )
+            verify_owner_only(directory, is_dir=True, label="Retained speech budget dir")
+            fd = open_nofollow(path.name, os.O_RDONLY, dir_fd=directory, share_for_replace=True)
             try:
-                info = os.fstat(fd)
-                if (
-                    not stat.S_ISREG(info.st_mode)
-                    or info.st_uid != os.geteuid()
-                    or info.st_nlink != 1
-                    or info.st_mode & 0o077
-                ):
-                    raise ValueError("Retained speech budget is unavailable")
+                verify_owner_only(fd, is_dir=False, label="Retained speech budget")
             finally:
                 os.close(fd)
             # This is a bounded existing-ledger read; no lock file, allowance,

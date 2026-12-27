@@ -5,12 +5,14 @@ No socket is opened: the injected AsyncBaseTransport supplies public SSE bytes.
 
 import asyncio
 import json
+import sys
 from contextlib import aclosing
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
+from core.platform.security import ensure_owner_dir, harden_owner_only
 from packages.providers import owned_unix_http
 from packages.providers.text import ProviderCleanupError, ProviderRefusal
 from packages.resources.processes import WorkerIdentity
@@ -42,8 +44,8 @@ class Lease:
 @pytest.fixture
 def endpoint(tmp_path):
     directory = tmp_path / "native"
-    directory.mkdir(mode=0o700)
-    (directory / "ipc").mkdir(mode=0o700)
+    ensure_owner_dir(directory)
+    ensure_owner_dir(directory / "ipc")
     value = gguf.GGUFEndpoint(
         directory,
         {
@@ -72,7 +74,7 @@ def retain(endpoint, *, identity=None, phase="exec_pending"):
 def write_phase(endpoint, phase, pid=100):
     path = endpoint.directory / "phase.json"
     path.write_text(json.dumps({"version": 1, "pid": pid, "phase": phase}))
-    path.chmod(0o600)
+    harden_owner_only(path)
 
 
 def stopped(pid=100, **proof):
@@ -191,7 +193,7 @@ async def test_sse_reframing_cannot_exceed_public_wire_limit(endpoint, monkeypat
 async def test_duplicate_startup_phase_fields_are_unknown(endpoint):
     path = endpoint.directory / "phase.json"
     path.write_bytes(b'{"version":1,"pid":100,"pid":100,"phase":"pre_exec_failed"}')
-    path.chmod(0o600)
+    harden_owner_only(path)
     with pytest.raises(ValueError, match="Duplicate"):
         await endpoint.release_after_stop(None, stopped())
     assert path.exists()
@@ -221,6 +223,10 @@ async def test_missing_or_late_terminal_refuses_after_preserving_deltas_and_clea
     assert len(requests) == 1
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX asyncio.open_unix_connection mock; see test_windows_phase2_media.py for Windows",
+)
 async def test_cancellation_waits_for_http_close_and_retains_failed_close(endpoint, monkeypatch):
     lease = retain(endpoint)
     # Exercise real HTTPX/httpcore/socket ownership without opening a socket.
@@ -425,6 +431,10 @@ async def test_no_lease_confirmed_pre_exec_failure_prunes_only_exact_phase(endpo
     assert not endpoint.directory.exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX symlink / lstat test without Developer Mode symlink privilege",
+)
 async def test_dangling_phase_is_unknown_not_never_launched(endpoint):
     (endpoint.directory / "phase.json").symlink_to(endpoint.directory / "absent")
     with pytest.raises(OSError):
@@ -439,6 +449,10 @@ async def test_partial_exec_pending_lease_stays_retained_even_when_outer_group_i
     assert not lease.forgotten and endpoint.leases and (endpoint.directory / "phase.json").exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Linux /proc stat and _scan_group mock",
+)
 async def test_failed_initial_group_scan_retains_partial_startup_for_reconciliation(
     endpoint, monkeypatch
 ):
@@ -452,6 +466,10 @@ async def test_failed_initial_group_scan_retains_partial_startup_for_reconciliat
     assert endpoint.leases[100] is lease
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Linux _pidfd_pid mock",
+)
 @pytest.mark.parametrize("fd_pid", [None, 101, -1])
 async def test_partial_pre_exec_failure_requires_all_original_observers_extinct(
     endpoint, monkeypatch, fd_pid

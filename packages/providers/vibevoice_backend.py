@@ -69,22 +69,22 @@ def _verify_files(root, records):
     The owner must protect assets/runtime against mutation after verification;
     later library opens are not an immutable snapshot of these descriptors.
     """
-    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    from core.platform.fs import open_dir_nofollow, open_nofollow
+
+    root_fd = open_dir_nofollow(root)
     try:
         for relative, record in sorted(records.items()):
             parts = relative.split("/")
             if any(part in {"", ".", ".."} for part in parts):
                 raise TTSBackendError("Invalid pinned voice manifest")
-            parent_fd = os.dup(root_fd)
+            parent_fd = open_dir_nofollow(".", dir_fd=root_fd)
             try:
                 for part in parts[:-1]:
-                    next_fd = os.open(
-                        part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
-                    )
+                    next_fd = open_dir_nofollow(part, dir_fd=parent_fd)
                     os.close(parent_fd)
                     parent_fd = next_fd
-                descriptor = os.open(
-                    parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd
+                descriptor = open_nofollow(
+                    parts[-1], os.O_RDONLY, dir_fd=parent_fd, share_for_replace=True
                 )
                 try:
                     info = os.fstat(descriptor)

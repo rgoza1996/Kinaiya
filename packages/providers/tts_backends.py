@@ -231,21 +231,21 @@ def _verify_assets(model_dir, voice):
     }
     if not required <= records.keys():
         raise TTSBackendError("Incomplete pinned voice manifest")
-    root_fd = os.open(model_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    from core.platform.fs import open_dir_nofollow, open_nofollow
+
+    root_fd = open_dir_nofollow(model_dir)
     try:
         for relative in sorted(required):
             record = records[relative]
             parts = relative.split("/")
-            parent_fd = os.dup(root_fd)
+            parent_fd = open_dir_nofollow(".", dir_fd=root_fd)
             try:
                 for part in parts[:-1]:
-                    next_fd = os.open(
-                        part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
-                    )
+                    next_fd = open_dir_nofollow(part, dir_fd=parent_fd)
                     os.close(parent_fd)
                     parent_fd = next_fd
-                descriptor = os.open(
-                    parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd
+                descriptor = open_nofollow(
+                    parts[-1], os.O_RDONLY, dir_fd=parent_fd, share_for_replace=True
                 )
                 try:
                     info = os.fstat(descriptor)

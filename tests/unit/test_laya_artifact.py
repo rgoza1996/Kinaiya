@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from core.platform.security import verify_owner_only
 from packages.providers.laya_artifact import (
     ARTIFACT_HEADER,
     WORKER_PID_HEADER,
@@ -58,8 +59,12 @@ def test_owned_snapshot_survives_source_replacement_and_cleans_only_itself(artif
         owned = verified.directory
         assert owned != source
         assert verified.model_alias == "public-synthetic" and verified.sha256 == pin
-        assert stat.S_IMODE(owned.stat().st_mode) == 0o700
-        assert stat.S_IMODE((owned / NAMES[0]).stat().st_mode) == 0o400
+        if sys.platform == "win32":
+            verify_owner_only(owned, is_dir=True)
+            verify_owner_only(owned / NAMES[0], is_dir=False)
+        else:
+            assert stat.S_IMODE(owned.stat().st_mode) == 0o700
+            assert stat.S_IMODE((owned / NAMES[0]).stat().st_mode) == 0o400
         (source / NAMES[0]).unlink()
         (source / NAMES[0]).write_bytes(b"untrusted replacement")
         assert (owned / NAMES[0]).read_bytes() == original
@@ -115,7 +120,11 @@ def test_manifest_structure_rejected_before_copy(artifact, change):
         pytest.fail("malformed manifest was accepted")
 
 
-@pytest.mark.parametrize("raw", [b"[]", b"null", b"{", b'"' + b"x" * 65536 + b'"'])
+@pytest.mark.parametrize(
+    "raw",
+    [b"[]", b"null", b"{", b'"' + b"x" * 65536 + b'"'],
+    ids=["list", "null", "brace", "oversized"],
+)
 def test_bounded_manifest_json(artifact, raw):
     with pytest.raises(ArtifactError), verified_laya_checkpoint(*artifact.freeze(raw)):
         pytest.fail("malformed manifest was accepted")
@@ -136,18 +145,40 @@ def test_no_follow_or_special_file_open(artifact, tmp_path, kind):
     if kind == "file":
         original = model / NAMES[0]
         original.rename(tmp_path / "outside")
-        original.symlink_to(tmp_path / "outside")
+        try:
+            original.symlink_to(tmp_path / "outside")
+        except OSError as exc:
+            if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
+                raise
+            pytest.skip("Windows file symlink requires Developer Mode")
     elif kind == "intermediate":
         (model / "encoder").rename(tmp_path / "outside")
-        (model / "encoder").symlink_to(tmp_path / "outside", target_is_directory=True)
+        if sys.platform == "win32":
+            import _winapi
+
+            _winapi.CreateJunction(str(tmp_path / "outside"), str(model / "encoder"))
+        else:
+            (model / "encoder").symlink_to(tmp_path / "outside", target_is_directory=True)
     elif kind == "root":
         link = tmp_path / "link"
-        link.symlink_to(model, target_is_directory=True)
+        if sys.platform == "win32":
+            import _winapi
+
+            _winapi.CreateJunction(str(model), str(link))
+        else:
+            link.symlink_to(model, target_is_directory=True)
         model = link
     elif kind == "manifest":
         manifest.rename(tmp_path / "outside")
-        manifest.symlink_to(tmp_path / "outside")
+        try:
+            manifest.symlink_to(tmp_path / "outside")
+        except OSError as exc:
+            if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
+                raise
+            pytest.skip("Windows file symlink requires Developer Mode")
     else:
+        if sys.platform == "win32":
+            pytest.skip("POSIX FIFO only")
         (model / NAMES[0]).unlink()
         os.mkfifo(model / NAMES[0])
     with pytest.raises(ArtifactError), verified_laya_checkpoint(model, manifest, pin):

@@ -1,5 +1,6 @@
 """Reject attacker-controlled PR contexts independently of repository YAML."""
 
+import sys
 from copy import deepcopy
 from pathlib import Path
 
@@ -97,6 +98,7 @@ def test_reviewed_branch_cannot_advance_or_receive_push_jobs():
     assert not authorize(context, event, policy)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux CI runner cgroup/SIGKILL termination")
 def test_refusal_terminates_original_worker_before_any_remaining_actions(monkeypatch):
     signals = []
     monkeypatch.setattr(runner_job_policy.os, "getppid", lambda: 101)
@@ -106,6 +108,7 @@ def test_refusal_terminates_original_worker_before_any_remaining_actions(monkeyp
     assert signals == [(101, runner_job_policy.signal.SIGKILL)]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux CI runner cgroup/SIGKILL termination")
 @pytest.mark.parametrize("in_service", [False, True])
 def test_unknown_worker_layout_can_only_stop_own_service_and_never_itself(monkeypatch, in_service):
     signals = []

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
-import os
 import stat
+import sys
 import threading
 from pathlib import Path
 
 import pytest
 
+from core.platform.security import ensure_owner_dir, harden_owner_only, verify_owner_only
 from services.distribution import wizard
 from services.distribution.credentials import (
     MASKED_KEY_INDICATOR,
@@ -86,7 +87,10 @@ def test_masked_api_key_lifecycle_skip_set_keep_replace_and_remove(tmp_path: Pat
     assert prof.name == "Primary Cloud"
     assert prof.base_url == "https://api.example.com/v1"
     assert prof.masked_api_key == MASKED_KEY_INDICATOR
-    assert stat.S_IMODE(env_path.stat().st_mode) == 0o600
+    if sys.platform == "win32":
+        verify_owner_only(env_path)
+    else:
+        assert stat.S_IMODE(env_path.stat().st_mode) == 0o600
 
     # 3. Keep existing key on blank Enter -> keep, key remains secret_v1.
     tty_keep = _FakeTTY([""])
@@ -143,7 +147,7 @@ def test_six_stored_profiles_and_unrelated_dotenv_variables_do_not_clobber(
         "EXPORTED_SAMPLE=42\n",
         encoding="utf-8",
     )
-    os.chmod(env_path, 0o600)
+    harden_owner_only(env_path)
 
     store = LocalCredentialsStore(env_path)
     expected_keys: dict[str, str] = {}
@@ -187,12 +191,16 @@ def test_six_stored_profiles_and_unrelated_dotenv_variables_do_not_clobber(
 
     raw_text = env_path.read_text(encoding="utf-8")
     assert "# User custom comments and unrelated variables must stay intact" in raw_text
-    assert stat.S_IMODE(env_path.stat().st_mode) == 0o600
+    if sys.platform == "win32":
+        verify_owner_only(env_path)
+    else:
+        assert stat.S_IMODE(env_path.stat().st_mode) == 0o600
 
 
 def test_wizard_interactive_key_persists_across_restart_and_cancellation_leaves_env_untouched(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    pytest.importorskip("fastapi")
     from services import launcher
 
     monkeypatch.setattr(
@@ -248,7 +256,10 @@ def test_wizard_interactive_key_persists_across_restart_and_cancellation_leaves_
 
     store = LocalCredentialsStore(env_path)
     assert store.get_api_key("p01") == secret_saved
-    assert stat.S_IMODE(env_path.stat().st_mode) == 0o600
+    if sys.platform == "win32":
+        verify_owner_only(env_path)
+    else:
+        assert stat.S_IMODE(env_path.stat().st_mode) == 0o600
 
     # 3. Re-run wizard pressing Enter on key prompt -> keeps existing key in providers.env.
     tty_keep = _FakeTTY(
@@ -333,7 +344,19 @@ def test_symlink_nofollow_control_chars_and_shell_expressions_Remain_literal(
     real_env = tmp_path / "real.env"
     real_env.write_text("KEEP=1\n", encoding="utf-8")
     symlink_env = tmp_path / "symlink.env"
-    symlink_env.symlink_to(real_env)
+    try:
+        symlink_env.symlink_to(real_env)
+    except OSError as exc:
+        if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
+            raise
+        import _winapi
+
+        real_dir = tmp_path / "real_dir"
+        ensure_owner_dir(real_dir)
+        (real_dir / "providers.env").write_text("KEEP=1\n", encoding="utf-8")
+        junc = tmp_path / "junc_dir"
+        _winapi.CreateJunction(str(real_dir), str(junc))
+        symlink_env = junc / "providers.env"
 
     with pytest.raises(InstallError, match="symlink"):
         LocalCredentialsStore(symlink_env)
@@ -388,4 +411,7 @@ def test_concurrent_writers_serialize_without_losing_profiles(tmp_path: Path) ->
     for i in range(1, 7):
         pid = f"p{i:02d}"
         assert final_store.get_api_key(pid) == f"sk-concurrent-{pid}-secret-{i * 101}"
-    assert stat.S_IMODE(env_path.stat().st_mode) == 0o600
+    if sys.platform == "win32":
+        verify_owner_only(env_path)
+    else:
+        assert stat.S_IMODE(env_path.stat().st_mode) == 0o600

@@ -48,6 +48,7 @@ class OptionsWorkspace extends StatefulWidget {
     required this.onClose,
     this.initialPage = OptionsPage.overview,
     this.startNewProvider = false,
+    this.onOpenOnboarding,
   });
   final AppState state;
   final PresentationController presentation;
@@ -55,6 +56,7 @@ class OptionsWorkspace extends StatefulWidget {
   final VoidCallback onClose;
   final OptionsPage initialPage;
   final bool startNewProvider;
+  final VoidCallback? onOpenOnboarding;
   @override
   State<OptionsWorkspace> createState() => _OptionsWorkspaceState();
 }
@@ -516,190 +518,204 @@ class _OptionsWorkspaceState extends State<OptionsWorkspace> {
         body: WorkspaceFrame(
           key: const ValueKey('options-workspace-frame'),
           inset: wide,
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (wide) SizedBox(width: 264, child: _navigation()),
-              if (wide) const VerticalDivider(width: 1),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(24, 20, 16, 12),
-                      child: Row(
-                        children: [
-                          if (!wide)
+          child: SafeArea(
+            top: false,
+            left: false,
+            right: false,
+            bottom: true,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (wide) SizedBox(width: 264, child: _navigation()),
+                if (wide) const VerticalDivider(width: 1),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(24, 20, 16, 12),
+                        child: Row(
+                          children: [
+                            if (!wide)
+                              IconButton(
+                                tooltip: 'Options navigation',
+                                icon: const Icon(Icons.menu),
+                                onPressed: () =>
+                                    _scaffold.currentState?.openDrawer(),
+                              ),
+                            Expanded(
+                              child: Text(
+                                _pageTitle,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme
+                                    .headlineSmall
+                                    ?.copyWith(fontWeight: FontWeight.w700),
+                              ),
+                            ),
                             IconButton(
-                              tooltip: 'Options navigation',
-                              icon: const Icon(Icons.menu),
-                              onPressed: () =>
-                                  _scaffold.currentState?.openDrawer(),
+                              tooltip: 'Refresh options',
+                              onPressed: _loading ? null : _refresh,
+                              icon: const Icon(Icons.refresh),
                             ),
-                          Expanded(
-                            child: Text(
-                              _pageTitle,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: Theme.of(context).textTheme.headlineSmall
-                                  ?.copyWith(fontWeight: FontWeight.w700),
+                            IconButton(
+                              key: const Key('settings-close'),
+                              tooltip: 'Close options',
+                              onPressed: widget.onClose,
+                              icon: const Icon(Icons.close),
                             ),
-                          ),
-                          IconButton(
-                            tooltip: 'Refresh options',
-                            onPressed: _loading ? null : _refresh,
-                            icon: const Icon(Icons.refresh),
-                          ),
-                          IconButton(
-                            key: const Key('settings-close'),
-                            tooltip: 'Close options',
-                            onPressed: widget.onClose,
-                            icon: const Icon(Icons.close),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const Divider(
-                      key: ValueKey('options-content-heading-divider'),
-                      height: 1,
-                    ),
-                    if (_page != OptionsPage.overview)
-                      _breadcrumbBar(wide: wide),
-                    if (_loading) const LinearProgressIndicator(minHeight: 2),
-                    if (_notice != null)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 24,
-                          vertical: 8,
+                          ],
                         ),
-                        child: Semantics(
+                      ),
+                      const Divider(
+                        key: ValueKey('options-content-heading-divider'),
+                        height: 1,
+                      ),
+                      if (_page != OptionsPage.overview)
+                        _breadcrumbBar(wide: wide),
+                      if (_loading)
+                        const LinearProgressIndicator(minHeight: 2),
+                      if (_notice != null)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 24,
+                            vertical: 8,
+                          ),
+                          child: Semantics(
+                            liveRegion: true,
+                            child: Text(_notice!),
+                          ),
+                        ),
+                      if (_visibleModelNotice case final notice?)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 24,
+                            vertical: 8,
+                          ),
+                          child: Semantics(
                           liveRegion: true,
-                          child: Text(_notice!),
+                          child: Text(notice),
                         ),
-                      ),
-                    if (_visibleModelNotice case final notice?)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 24,
-                          vertical: 8,
                         ),
-                        child: Semantics(liveRegion: true, child: Text(notice)),
-                      ),
-                    if (_pending case final pending?)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 24,
-                          vertical: 8,
-                        ),
-                        child: DesignPanel(
-                          padding: const EdgeInsets.all(12),
-                          child: Wrap(
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            spacing: 12,
-                            runSpacing: 8,
-                            children: [
-                              Text(pending.notice),
-                              TextButton(
-                                onPressed:
-                                    agentModelWrites.canLookup(
-                                      pending,
-                                      widget.state.client!.modelSettings,
-                                      _models?.writeAuthority,
-                                    )
-                                    ? _checkModelSave
-                                    : null,
-                                child: const Text('Check save status'),
-                              ),
-                              if (agentModelWrites.canRetry(
-                                pending,
-                                widget.state.client!.modelSettings,
-                                _models?.writeAuthority,
-                              ))
+                      if (_pending case final pending?)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 24,
+                            vertical: 8,
+                          ),
+                          child: DesignPanel(
+                            padding: const EdgeInsets.all(12),
+                            child: Wrap(
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              spacing: 12,
+                              runSpacing: 8,
+                              children: [
+                                Text(pending.notice),
                                 TextButton(
-                                  onPressed: () => _retryModel(pending),
-                                  child: const Text('Retry the same save'),
+                                  onPressed:
+                                      agentModelWrites.canLookup(
+                                        pending,
+                                        widget.state.client!.modelSettings,
+                                        _models?.writeAuthority,
+                                      )
+                                      ? _checkModelSave
+                                      : null,
+                                  child: const Text('Check save status'),
                                 ),
-                            ],
+                                if (agentModelWrites.canRetry(
+                                  pending,
+                                  widget.state.client!.modelSettings,
+                                  _models?.writeAuthority,
+                                ))
+                                  TextButton(
+                                    onPressed: () => _retryModel(pending),
+                                    child: const Text('Retry the same save'),
+                                  ),
+                              ],
+                            ),
                           ),
                         ),
-                      ),
-                    if (_runtimeScope?.notice case final notice?)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 24,
-                          vertical: 8,
+                      if (_runtimeScope?.notice case final notice?)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 24,
+                            vertical: 8,
+                          ),
+                          child: Semantics(
+                          liveRegion: true,
+                          child: Text(notice),
                         ),
-                        child: Semantics(liveRegion: true, child: Text(notice)),
-                      ),
-                    if (_runtimePending case final pending?)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 24,
-                          vertical: 8,
                         ),
-                        child: DesignPanel(
-                          padding: const EdgeInsets.all(12),
-                          child: Wrap(
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            spacing: 12,
-                            runSpacing: 8,
-                            children: [
-                              Text(pending.notice),
-                              TextButton(
-                                onPressed:
-                                    agentRuntimeWrites.canLookup(
-                                      pending,
-                                      widget.state.client!.runtimeSettings,
-                                      _runtime?.writeAuthority,
-                                    )
-                                    ? _checkRuntimeSave
-                                    : null,
-                                child: const Text(
-                                  'Check execution save status',
-                                ),
-                              ),
-                              if (agentRuntimeWrites.canRetry(
-                                pending,
-                                widget.state.client!.runtimeSettings,
-                                _runtime?.writeAuthority,
-                              ))
+                      if (_runtimePending case final pending?)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 24,
+                            vertical: 8,
+                          ),
+                          child: DesignPanel(
+                            padding: const EdgeInsets.all(12),
+                            child: Wrap(
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              spacing: 12,
+                              runSpacing: 8,
+                              children: [
+                                Text(pending.notice),
                                 TextButton(
-                                  onPressed: () => _retryRuntime(pending),
+                                  onPressed:
+                                      agentRuntimeWrites.canLookup(
+                                        pending,
+                                        widget.state.client!.runtimeSettings,
+                                        _runtime?.writeAuthority,
+                                      )
+                                      ? _checkRuntimeSave
+                                      : null,
                                   child: const Text(
-                                    'Retry the same execution save',
+                                    'Check execution save status',
                                   ),
                                 ),
-                            ],
+                                if (agentRuntimeWrites.canRetry(
+                                  pending,
+                                  widget.state.client!.runtimeSettings,
+                                  _runtime?.writeAuthority,
+                                ))
+                                  TextButton(
+                                    onPressed: () => _retryRuntime(pending),
+                                    child: const Text(
+                                      'Retry the same execution save',
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      Expanded(
+                        child: Padding(
+                          padding: _page == OptionsPage.overview
+                              ? EdgeInsets.zero
+                              : EdgeInsets.fromLTRB(
+                                  wide ? 32 : 16,
+                                  8,
+                                  wide ? 32 : 16,
+                                  bounds.maxHeight < 520 ? 8 : 24,
+                                ),
+                          child: UiFadeTransition(
+                            alignment: Alignment.topLeft,
+                            enabled:
+                                widget
+                                    .presentation
+                                    .preferences
+                                    .animateTransitions &&
+                                !widget.presentation.preferences.reducedMotion,
+                            transitionKey: '${_page.name}:${_harness ?? ''}',
+                            child: _content(),
                           ),
                         ),
                       ),
-                    Expanded(
-                      child: Padding(
-                        padding: _page == OptionsPage.overview
-                            ? EdgeInsets.zero
-                            : EdgeInsets.fromLTRB(
-                                wide ? 32 : 16,
-                                8,
-                                wide ? 32 : 16,
-                                bounds.maxHeight < 520 ? 8 : 24,
-                              ),
-                        child: UiFadeTransition(
-                          alignment: Alignment.topLeft,
-                          enabled:
-                              widget
-                                  .presentation
-                                  .preferences
-                                  .animateTransitions &&
-                              !widget.presentation.preferences.reducedMotion,
-                          transitionKey: '${_page.name}:${_harness ?? ''}',
-                          child: _content(),
-                        ),
-                      ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       );
@@ -1065,6 +1081,13 @@ class _OptionsWorkspaceState extends State<OptionsWorkspace> {
                   icon: const Icon(Icons.auto_awesome_outlined, size: 18),
                   label: const Text('Character'),
                 ),
+                if (widget.onOpenOnboarding != null)
+                  OutlinedButton.icon(
+                    key: const ValueKey('options-shortcut-onboarding'),
+                    onPressed: widget.onOpenOnboarding,
+                    icon: const Icon(Icons.rocket_launch_outlined, size: 18),
+                    label: const Text('Guided onboarding'),
+                  ),
                 if (recent != null &&
                     !const {
                       OptionsPage.connection,

@@ -8,7 +8,6 @@ Only disposable synthetic CPU processes and real kernel descriptors are used.
 
 import asyncio
 import errno
-import fcntl
 import hashlib
 import os
 import select
@@ -16,6 +15,14 @@ import signal
 import sys
 
 import pytest
+
+if sys.platform == "win32":
+    pytest.skip(
+        "Linux fcntl/pidfd media retirement tests; see test_windows_phase2_resources.py for Windows",
+        allow_module_level=True,
+    )
+
+import fcntl
 
 from packages.contracts import media
 from packages.resources.media_processes import (

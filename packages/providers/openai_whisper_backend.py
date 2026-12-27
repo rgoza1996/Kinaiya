@@ -13,6 +13,8 @@ import stat
 from fractions import Fraction
 from pathlib import Path
 
+from core.platform.fs import open_nofollow
+
 SAMPLE_RATE = 16000
 MAX_SECONDS = 60
 MAX_SAMPLES = SAMPLE_RATE * MAX_SECONDS
@@ -115,7 +117,7 @@ class OpenAIWhisperBackend:
 
     def _checkpoint_bytes(self):
         try:
-            descriptor = os.open(self.checkpoint, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            descriptor = open_nofollow(self.checkpoint, os.O_RDONLY, share_for_replace=True)
             with os.fdopen(descriptor, "rb") as source:
                 info = os.fstat(source.fileno())
                 if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_CHECKPOINT_BYTES:

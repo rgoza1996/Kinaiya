@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import socket
+import sys
 
 import pytest
 
@@ -28,6 +29,10 @@ def write(tmp_path, name: str, body: str):
     return p
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Linux bubblewrap BWRAP_BIN tests; see test_win32_sandbox.py for Windows",
+)
 def test_fail_closed_without_isolation(tmp_path, monkeypatch):
     src = write(tmp_path, "s.py", "def select_context(p):\n    return []\n")
     monkeypatch.setattr(S, "BWRAP_BIN", "/nonexistent/bwrap-xyz")
@@ -71,6 +76,10 @@ def test_network_denied(tmp_path):
     assert srv.fileno() == -1
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Linux bubblewrap network probe mock; see test_win32_sandbox.py for Windows",
+)
 def test_network_denied_closes_listener_when_runner_raises(tmp_path, monkeypatch):
     holder: list[socket.socket] = []
     real_socket = socket.socket
@@ -156,6 +165,7 @@ def test_argv_binds_only_copies_and_tmpfs_work():
     assert "--bind" not in argv
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX resource.setrlimit only")
 def test_apply_limits_fails_closed_when_rlimit_denied(monkeypatch):
     import resource
 

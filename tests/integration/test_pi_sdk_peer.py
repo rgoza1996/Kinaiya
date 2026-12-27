@@ -2,7 +2,6 @@
 
 import asyncio
 import base64
-import fcntl
 import json
 import os
 import shutil
@@ -14,6 +13,15 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+
+if sys.platform == "win32":
+    pytest.skip(
+        "Linux bwrap/fcntl Pi SDK peer integration tests",
+        allow_module_level=True,
+    )
+
+import fcntl
+
 import uvicorn
 
 from packages.agent_adapters.external_submission import PiSubmission

@@ -1,0 +1,46 @@
+#pragma code_page(65001)
+#include <windows.h>
+
+LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+
+101 ICON "../../apps/kinaiya_flutter/windows/runner/resources/app_icon.ico"
+1 24 "setup.exe.manifest"
+
+201 RCDATA "../../apps/kinaiya_flutter/assets/fonts/Inter-Regular.ttf"
+202 RCDATA "../../apps/kinaiya_flutter/assets/fonts/Inter-SemiBold.ttf"
+203 RCDATA "../../apps/kinaiya_flutter/assets/fonts/Inter-Bold.ttf"
+204 RCDATA "../../apps/kinaiya_flutter/assets/design/kinaiya-moonlit-desktop-v2.png"
+205 RCDATA "../../apps/kinaiya_flutter/assets/character/kinaiya-seated-idle-v2.png"
+206 RCDATA "../../apps/kinaiya_flutter/assets/character/kinaiya-core-v1.png"
+207 RCDATA "../../apps/kinaiya_flutter/assets/character/kinaiya-activity-v1.png"
+209 RCDATA "../../apps/kinaiya_flutter/assets/design/kinaiya-options-gear-v1.png"
+210 RCDATA "../../apps/kinaiya_flutter/assets/mascot/kinaiya-mascot.png"
+
+1 VERSIONINFO
+ FILEVERSION 1,0,0,0
+ PRODUCTVERSION 1,0,0,0
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEFLAGS 0x0L
+ FILEOS VOS__WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904e4"
+        BEGIN
+            VALUE "CompanyName", "Kinaiya\0"
+            VALUE "FileDescription", "Kinaiya Native Setup & Maintenance\0"
+            VALUE "FileVersion", "1.0.0.0\0"
+            VALUE "InternalName", "kinaiya-setup\0"
+            VALUE "LegalCopyright", "Apache-2.0\0"
+            VALUE "OriginalFilename", "kinaiya-setup.exe\0"
+            VALUE "ProductName", "Kinaiya\0"
+            VALUE "ProductVersion", "1.0.0.0\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1252
+    END
+END

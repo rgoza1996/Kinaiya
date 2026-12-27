@@ -11,7 +11,6 @@ qualification or proof that a Session has admitted the eventual decoder.
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import inspect
 import json
 import logging
@@ -45,6 +44,10 @@ from packages.resources.processes import (
     _Managed,
     _pidfd_supported,
 )
+
+IS_WINDOWS = sys.platform == "win32"
+if not IS_WINDOWS:
+    import fcntl
 
 __all__ = [
     "MediaLaunchBinding",
@@ -255,6 +258,98 @@ class _Socket(_Descriptor):
         return super().close()
 
 
+class _Win32HandleOwner:
+    """Close-once owner for a Win32 HANDLE (pipe, job, or process)."""
+
+    def __init__(self, handle: int | None, *, kind: str = "generic") -> None:
+        self.fd = handle
+        self.kind = kind
+        self.closed = handle is None
+        self.unknown = False
+        self.waiters = {}
+        self.identity_id: str | None = None
+
+    def close(self) -> bool:
+        if self.waiters:
+            return False
+        if self.fd is None:
+            return self.closed and not self.unknown
+        handle, self.fd = self.fd, None
+        try:
+            from packages.resources._win32_job import close_handle, terminate_job
+
+            if self.kind == "job":
+                terminate_job(handle, 1)
+            close_handle(handle)
+        except BaseException:
+            self.unknown = True
+            raise
+        self.closed = True
+        return True
+
+
+class _Win32PipeDuplex:
+    """Windows anonymous pipe pair duplex matching _Duplex contract."""
+
+    def __init__(self, launch, in_owner: _Win32HandleOwner, out_owner: _Win32HandleOwner) -> None:
+        self._launch = launch
+        self._in_owner = in_owner
+        self._out_owner = out_owner
+        self._busy: set[str] = set()
+
+    async def send_chunk(self, data: bytes) -> None:
+        if type(data) is not bytes:
+            _error("bad_packet")
+        if not 1 <= len(data) <= _BLOCK:
+            _error("bound")
+        await self._dispatch("write", data)
+
+    async def recv_chunk(self, max_bytes: int) -> bytes:
+        if type(max_bytes) is not int:
+            _error("bad_packet")
+        if not 1 <= max_bytes <= _BLOCK:
+            _error("bound")
+        return await self._dispatch("read", max_bytes)
+
+    async def _dispatch(self, direction: str, value):
+        launch = self._launch
+        launch._pool._loop_now()
+        launch._owned()
+        owner = self._in_owner if direction == "read" else self._out_owner
+        if launch._fenced or not launch._granted or owner.fd is None:
+            _error("expired")
+        if direction in self._busy:
+            _error("capacity")
+        self._busy.add(direction)
+        try:
+            task = launch._task(self._io(direction, value, owner), io=True)
+        except BaseException:
+            self._busy.discard(direction)
+            raise
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+
+    async def _io(self, direction: str, value, owner: _Win32HandleOwner):
+        from packages.resources._win32_job import read_handle, write_handle_all
+
+        try:
+            if self._launch._fenced or owner.fd is None:
+                _error("expired")
+            if direction == "read":
+                return await asyncio.to_thread(read_handle, owner.fd, value)
+            await asyncio.to_thread(write_handle_all, owner.fd, value)
+            return None
+        except MediaProcessError:
+            raise
+        except Exception:
+            raise MediaProcessError() from None
+        finally:
+            self._busy.discard(direction)
+
+
 class _Directory:
     """One reusable, positively closed streaming observation owner."""
 
@@ -448,6 +543,8 @@ class MediaLaunch:
         self._cgroup_empty_snapshot = None
         self._tasks, self._io_tasks = set(), set()
         self._child = self._control = self._managed = None
+        self._win32_ctrl_in = self._win32_ctrl_out = None
+        self._win32_job_owner = self._win32_proc_owner = None
         self._process = None
         self._pass_owners, self._all_owners, self._drains = [], [], []
         self._grant_writer = None
@@ -645,7 +742,47 @@ class MediaLaunch:
         if entry != BOOTSTRAP_ENTRY:
             _error()
 
+    def _win32_owner(self, handle: int | None, *, kind: str = "generic", passed: bool = False):
+        owner = _Win32HandleOwner(handle, kind=kind)
+        self._all_owners.append(owner)
+        if passed:
+            self._pass_owners.append(owner)
+        return owner
+
+    async def _drain_win32(self, owner: _Win32HandleOwner):
+        from packages.resources._win32_job import read_handle
+
+        try:
+            while owner.fd is not None:
+                chunk = await asyncio.to_thread(read_handle, owner.fd, 8192)
+                if not chunk:
+                    return
+        except Exception:
+            return
+
+    async def _read_bootstrap_entry_win32(self, owner: _Win32HandleOwner, deadline):
+        from packages.resources._win32_job import read_handle
+
+        entry = bytearray()
+        remaining = None if deadline is None else deadline - asyncio.get_running_loop().time()
+        if remaining is not None and remaining <= 0:
+            _error()
+        async with asyncio.timeout(remaining):
+            while len(entry) < len(BOOTSTRAP_ENTRY):
+                if owner.fd is None or owner.closed or owner.unknown:
+                    _error()
+                part = await asyncio.to_thread(
+                    read_handle, owner.fd, len(BOOTSTRAP_ENTRY) - len(entry)
+                )
+                if not part:
+                    _error()
+                entry.extend(part)
+        if entry != BOOTSTRAP_ENTRY:
+            _error()
+
     async def _spawn_owned(self, manager):
+        if IS_WINDOWS:
+            return await self._spawn_owned_win32(manager)
         self._owned()
         # Legacy unscoped media has no implicit preparation timer. Scoped
         # preparation retains its original absolute deadline from admission.
@@ -859,6 +996,209 @@ class MediaLaunch:
             if self._fenced:
                 self._pool._ensure_cleanup(self)
 
+    async def _spawn_owned_win32(self, manager):
+        from packages.resources._win32_job import (
+            assign_process_to_job,
+            boot_id_and_uptime_ns,
+            create_anonymous_pipe,
+            create_job_object,
+            duplicate_fd_to_handle,
+            open_nul_handle,
+            resume_and_close_thread,
+            spawn_suspended_process,
+            terminate_process_handle,
+            verify_process_handle,
+            write_handle_all,
+        )
+        from packages.resources.processes import _Win32ProcessAdapter
+
+        self._owned()
+        entry_deadline = self._cgroup_startup_deadline
+        try:
+            if self._start_mode == "prepared":
+                await self._start_assigned.wait()
+                if asyncio.current_task() is not self._start_task:
+                    self._metadata_unknown = True
+                    _error()
+            if self._fenced or not self._pool._current(self):
+                _error("expired")
+
+            p2c_r, p2c_w = create_anonymous_pipe(inherit_read=True, inherit_write=False)
+            self._win32_ctrl_out = self._win32_owner(p2c_w)
+            child_ctrl_in = self._win32_owner(p2c_r, passed=True)
+
+            c2p_r, c2p_w = create_anonymous_pipe(inherit_read=False, inherit_write=True)
+            self._win32_ctrl_in = self._win32_owner(c2p_r)
+            child_ctrl_out = self._win32_owner(c2p_w, passed=True)
+
+            grant_r, grant_w = create_anonymous_pipe(inherit_read=True, inherit_write=False)
+            grant_read = self._win32_owner(grant_r, passed=True)
+            self._grant_writer = self._win32_owner(grant_w)
+
+            config_r, config_w = create_anonymous_pipe(inherit_read=True, inherit_write=False)
+            config_read = self._win32_owner(config_r, passed=True)
+            config_write = self._win32_owner(config_w)
+
+            stdout_r, stdout_w = create_anonymous_pipe(inherit_read=False, inherit_write=True)
+            stdout_read = self._win32_owner(stdout_r)
+            stdout_write = self._win32_owner(stdout_w, passed=True)
+
+            stderr_r, stderr_w = create_anonymous_pipe(inherit_read=False, inherit_write=True)
+            stderr_read = self._win32_owner(stderr_r)
+            stderr_write = self._win32_owner(stderr_w, passed=True)
+
+            stdin_nul = self._win32_owner(open_nul_handle(write=False, inherit=True), passed=True)
+
+            nonce = secrets.token_hex(16)
+            self._bootstrap_nonce = nonce
+            spec = self._pool._spec
+            raw = json.dumps(
+                {
+                    "nonce": nonce,
+                    "parent_pid": os.getpid(),
+                    "argv": list(spec.argv),
+                    "cwd": str(spec.cwd),
+                    "env": spec.child_env(),
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8", "strict")
+            if len(raw) > _BLOCK:
+                _error("bound")
+
+            self._spawn_phase = True
+            source_fd = self._grant._fd_for_spawn(self)
+            if type(source_fd) is not int or source_fd <= 2:
+                _error()
+            source_dup = self._win32_owner(
+                duplicate_fd_to_handle(source_fd, inherit=True), passed=True
+            )
+            bootstrap = str(Path(__file__).with_name("_media_bootstrap.py").resolve())
+            self._bootstrap_path = bootstrap
+            scoped = getattr(self, "_cgroup_scope", None)
+
+            with self._pool._lock:
+                if self._fenced or self._pool._closed:
+                    _error("expired")
+                if scoped is not None:
+                    with scoped._lock:
+                        if (
+                            getattr(self, "_cgroup_scope", None) is not scoped
+                            or getattr(scoped, "_pool", None) is not self._cgroup_custody_owner
+                        ):
+                            _error("conflict")
+                        scoped._check_bindable_for(self)
+
+                worker_job = create_job_object(kill_on_close=True)
+                self._win32_job_owner = self._win32_owner(worker_job, kind="job")
+                self._spawn_dispatched = True
+                h_proc, h_thread, pid, _ = spawn_suspended_process(
+                    [
+                        sys.executable,
+                        bootstrap,
+                        "--win32-handles",
+                        str(grant_read.fd),
+                        str(config_read.fd),
+                        nonce,
+                        str(child_ctrl_in.fd),
+                        str(child_ctrl_out.fd),
+                        str(source_dup.fd),
+                        BOOTSTRAP_ENTRY_FLAG,
+                    ],
+                    cwd=spec.cwd,
+                    env=spec.child_env(),
+                    inherit_handles=(
+                        grant_read.fd,
+                        config_read.fd,
+                        child_ctrl_in.fd,
+                        child_ctrl_out.fd,
+                        source_dup.fd,
+                    ),
+                    stdin_handle=stdin_nul.fd,
+                    stdout_handle=stdout_write.fd,
+                    stderr_handle=stderr_write.fd,
+                )
+                self._win32_proc_owner = self._win32_owner(h_proc, kind="process")
+                verified = verify_process_handle(h_proc, expected_pid=pid)
+                if verified is None:
+                    terminate_process_handle(h_proc, 1)
+                    resume_and_close_thread(h_thread)
+                    _error()
+                _, start, _ = verified
+
+                if manager._supervisor_job is not None and manager._supervisor_job.handle:
+                    assign_process_to_job(manager._supervisor_job.handle, h_proc)
+                if scoped is not None:
+                    scoped._assign_win32_process(self, h_proc)
+                assign_process_to_job(worker_job, h_proc)
+
+                resume_and_close_thread(h_thread)
+
+            proc = _Win32ProcessAdapter(pid, h_proc, worker_job, stdout_read.fd, stderr_read.fd)
+            self._process = proc
+            self._spawn_finished = True
+            self._future_spawn = False
+            self._managed = _Managed(
+                spec=spec,
+                process=proc,
+                pgid=pid,
+                win32_process_handle=h_proc,
+                win32_job_handle=worker_job,
+            )
+            self._drains = [self._task(self._drain_win32(stderr_read))]
+            for owner in self._pass_owners:
+                self._close(owner)
+            await asyncio.to_thread(write_handle_all, config_write.fd, raw)
+            self._close(config_write)
+            if not self._close_parent_source():
+                _error()
+            await self._read_bootstrap_entry_win32(stdout_read, entry_deadline)
+            self._drains.insert(0, self._task(self._drain_win32(stdout_read)))
+            if self._fenced or self._pool._closed:
+                _error("expired")
+            recheck = verify_process_handle(h_proc, expected_pid=pid, expected_creation_time=start)
+            if recheck is None:
+                _error()
+            self._leader = self._win32_proc_owner
+            self._managed.leader_starttime = start
+            self._verified = True
+            if self._start_mode == "prepared":
+                boot_id, _ = boot_id_and_uptime_ns()
+                self._win32_proc_owner.identity_id = secrets.token_hex(16)
+                identity = MediaProcessIdentity(
+                    pid=pid,
+                    start_tick=start // 1000,
+                    boot_id=boot_id,
+                    nonce=nonce,
+                    pidfd_owner=self._win32_proc_owner.identity_id,
+                )
+                self._prepared_identity = _snapshot(identity, MediaProcessIdentity)
+                self._prepared_leader = self._win32_proc_owner
+                self._prepared = MediaPreparedChild(self)
+                if self._cgroup_scope is not None:
+                    await self._wait_scoped_enrollment()
+                if self._fenced or not self._pool._current(self):
+                    _error("expired")
+                return self._prepared
+            return self._grant_exec()
+        except MediaProcessError:
+            self._pool.fence(self)
+            raise
+        except BaseException as error:
+            self._pool.fence(self)
+            if not isinstance(error, Exception):
+                raise
+            raise MediaProcessError() from None
+        finally:
+            if not self._spawn_dispatched:
+                self._future_spawn = False
+            elif self._process is not None:
+                self._future_spawn = False
+                self._spawn_finished = True
+            self._spawn_phase = False
+            if self._fenced:
+                self._pool._ensure_cleanup(self)
+
     async def _wait_scoped_enrollment(self):
         scope = self._cgroup_scope
         deadline = self._cgroup_startup_deadline
@@ -905,6 +1245,17 @@ class MediaLaunch:
             or owner.identity_id != self._prepared_identity.pidfd_owner
         ):
             return False
+        if IS_WINDOWS:
+            from packages.resources._win32_job import verify_process_handle
+
+            return (
+                verify_process_handle(
+                    owner.fd,
+                    expected_pid=managed.process.pid,
+                    expected_creation_time=managed.leader_starttime,
+                )
+                is not None
+            )
         observed = self._stat(managed.process.pid)
         return (
             observed is not None
@@ -922,14 +1273,23 @@ class MediaLaunch:
         if self._start_mode == "prepared" and not self._held_current():
             _error()
         scope = self._cgroup_scope
+
+        def _send_grant_byte() -> None:
+            if IS_WINDOWS:
+                from packages.resources._win32_job import write_handle_all
+
+                write_handle_all(self._grant_writer.fd, b"\x01")
+            else:
+                if os.write(self._grant_writer.fd, b"\x01") != 1:
+                    _error()
+            if not self._close(self._grant_writer):
+                _error()
+
         with self._pool._lock:
             if self._close_unknown or self._fenced:
                 _error("expired")
             if scope is None:
-                if os.write(self._grant_writer.fd, b"\x01") != 1:
-                    _error()
-                if not self._close(self._grant_writer):
-                    _error()
+                _send_grant_byte()
                 self._granted = self._managed.granted = True
             else:
                 try:
@@ -944,16 +1304,18 @@ class MediaLaunch:
                             _error("expired")
                         if not self._held_current():
                             _error("expired")
-                        if os.write(self._grant_writer.fd, b"\x01") != 1:
-                            _error()
-                        if not self._close(self._grant_writer):
-                            _error()
+                        _send_grant_byte()
                         self._granted = self._managed.granted = True
                 except MediaProcessError:
                     raise
                 except Exception:
                     _error("expired")
-        self._child = MediaChild(self, _Duplex(self, self._control))
+        if IS_WINDOWS:
+            self._child = MediaChild(
+                self, _Win32PipeDuplex(self, self._win32_ctrl_in, self._win32_ctrl_out)
+            )
+        else:
+            self._child = MediaChild(self, _Duplex(self, self._control))
         return self._child
 
     async def _release_prepared(self):
@@ -1223,6 +1585,26 @@ class MediaLaunch:
             # Trusted ungranted bootstrap can only exit on original grant EOF.
             await proc.wait()
             return proc.returncode is not None
+        if IS_WINDOWS:
+            from packages.resources._win32_job import query_job_pids, terminate_job
+
+            job_h = self._win32_job_owner.fd if self._win32_job_owner else None
+            if job_h:
+                terminate_job(job_h, 1)
+            else:
+                proc.kill()
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + float(self._pool._spec.stop_timeout_s)
+            while True:
+                pids = query_job_pids(job_h) if job_h else []
+                if proc.returncode is not None and not pids:
+                    await proc.wait()
+                    return not self._metadata_unknown
+                if loop.time() >= deadline:
+                    return False
+                if job_h:
+                    terminate_job(job_h, 1)
+                await asyncio.sleep(0.01)
         self._capture_members()
         manager._media_signal(self, signal.SIGTERM)
         loop = asyncio.get_running_loop()

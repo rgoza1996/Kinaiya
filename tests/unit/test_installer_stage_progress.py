@@ -157,7 +157,7 @@ def test_stage_failures_report_failing_stage_remediation_and_private_log(
         json_output=False,
         stream=out,
         err_stream=err,
-        width=140,
+        width=240,
         no_color=True,
     )
     reporter.start_stage(stage)

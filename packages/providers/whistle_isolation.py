@@ -1,4 +1,4 @@
-"""Linux syscall network fence, applied before optional/native imports.
+"""Network fence for Whistle/Qwen3 workers (Linux seccomp-bpf, Windows AppContainer/LPAC).
 
 This blocks new network channels and send-family/io_uring bypasses. It is not
 a general hostile-code, filesystem or host-administrator sandbox.
@@ -43,7 +43,97 @@ REQUIRED = {
 }
 
 
+def _deny_network_win32() -> str:
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+    token_query = 0x0008
+    token_is_appcontainer = 29
+    token_capabilities = 30
+
+    class _TOKEN_GROUPS(ctypes.Structure):
+        _fields_ = [("GroupCount", wintypes.DWORD), ("Groups", ctypes.c_void_p)]
+
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(
+        kernel32.GetCurrentProcess(), token_query, ctypes.byref(token)
+    ):
+        raise RuntimeError("Whistle Windows token inspection unavailable")
+    try:
+        is_ac = wintypes.DWORD(0)
+        ret_len = wintypes.DWORD(0)
+        if not advapi32.GetTokenInformation(
+            token,
+            token_is_appcontainer,
+            ctypes.byref(is_ac),
+            ctypes.sizeof(is_ac),
+            ctypes.byref(ret_len),
+        ):
+            raise RuntimeError("Whistle AppContainer token status unavailable")
+        if is_ac.value != 1:
+            raise RuntimeError("Whistle Windows isolation requires AppContainer/LPAC token")
+
+        cap_len = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(token, token_capabilities, None, 0, ctypes.byref(cap_len))
+        if cap_len.value > 0:
+            buf = ctypes.create_string_buffer(cap_len.value)
+            if not advapi32.GetTokenInformation(
+                token, token_capabilities, buf, cap_len.value, ctypes.byref(cap_len)
+            ):
+                raise RuntimeError("Whistle AppContainer capabilities unavailable")
+            groups = ctypes.cast(buf, ctypes.POINTER(_TOKEN_GROUPS)).contents
+            if groups.GroupCount != 0:
+                raise RuntimeError("Whistle LPAC isolation requires zero network capabilities")
+    finally:
+        kernel32.CloseHandle(token)
+
+    for family, addr in (
+        (socket.AF_INET, ("1.1.1.1", 80)),
+        (socket.AF_INET, ("127.0.0.1", 8760)),
+        (socket.AF_INET6, ("2606:4700:4700::1111", 80)),
+    ):
+        conn = None
+        try:
+            conn = socket.socket(family, socket.SOCK_STREAM)
+            conn.settimeout(0.25)
+            conn.connect(addr)
+        except OSError:
+            continue
+        else:
+            raise RuntimeError("Whistle LPAC network isolation probe failed")
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+    return "lpac-network-v1"
+
+
 def deny_network():
+    if sys.platform == "win32":
+        return _deny_network_win32()
     if sys.platform != "linux" or platform.machine() != "x86_64" or sys.byteorder != "little":
         raise RuntimeError("Pinned Whistle isolation requires Linux x86_64")
     libc = ctypes.CDLL(None, use_errno=True)

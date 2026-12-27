@@ -24,6 +24,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from core.platform.fs import (
+    IS_WINDOWS,
+    has_reparse_point_ancestor,
+    is_reparse_point,
+    mkdir_nofollow,
+    open_dir_nofollow,
+    open_nofollow,
+)
+
 
 class PolicyDenied(Exception):
     """Raised when a tool action is outside the granted policy."""
@@ -119,6 +128,8 @@ class ToolPolicy:
             candidate = Path(root)
             if not candidate.is_absolute():
                 candidate = self.workspace / candidate
+            if is_reparse_point(candidate) or has_reparse_point_ancestor(candidate):
+                raise PolicyDenied("read-only roots must not use symlink aliases")
             resolved = candidate.resolve()
             if resolved != Path(os.path.abspath(candidate)):
                 raise PolicyDenied("read-only roots must not use symlink aliases")
@@ -240,6 +251,26 @@ class ToolPolicy:
         parts = resolved.relative_to(self.workspace).parts
         if not parts:
             raise PolicyDenied("A file path is required")
+        if IS_WINDOWS:
+            descriptor = (
+                open_dir_nofollow(self.workspace)
+                if self._workspace_root_fd is None
+                else os.dup(self._workspace_root_fd)
+            )
+            try:
+                for part in parts[:-1]:
+                    if create:
+                        try:
+                            mkdir_nofollow(part, dir_fd=descriptor)
+                        except FileExistsError:
+                            pass
+                    child = open_dir_nofollow(part, dir_fd=descriptor)
+                    os.close(descriptor)
+                    descriptor = child
+                yield descriptor, parts[-1], resolved
+            finally:
+                os.close(descriptor)
+            return
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
         descriptor = (
             os.open(self.workspace, flags)
@@ -262,7 +293,7 @@ class ToolPolicy:
 
     def read_bytes(self, path: str | Path, maximum=262144) -> bytes:
         with self.scoped_parent(path) as (parent, name, _):
-            descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
+            descriptor = open_nofollow(name, os.O_RDONLY, dir_fd=parent, share_for_replace=True)
             with os.fdopen(descriptor, "rb") as stream:
                 return stream.read(maximum)
 

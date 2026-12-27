@@ -4,10 +4,8 @@ import asyncio
 import hashlib
 import inspect
 import json
-import os
-import sqlite3
-import stat
 
+from core.platform.storage import open_protected_sqlite
 from packages.contracts.models import AppendRequest, new_id
 from packages.contracts.standing_resource_finalization import (
     StandingResourceFinalizationReceipt,
@@ -122,16 +120,7 @@ class ResourceCoordinator:
         self._has_qwen3 = "qwen3" in self.manager.status()["workers"]
         self._has_text = text_worker_id in workers
         database = state.path.parent / "resource-actions.sqlite"
-        fd = os.open(
-            database, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600
-        )
-        try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o077:
-                raise ValueError("Resource action ledger must be an owner-only regular file")
-        finally:
-            os.close(fd)
-        self.db = sqlite3.connect(database)
+        self.db = open_protected_sqlite(database, allow_existing_umask_upgrade=True)
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS actions (key TEXT PRIMARY KEY, digest TEXT, result TEXT)"
         )

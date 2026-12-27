@@ -15,6 +15,7 @@ import array
 import ctypes
 import os
 import struct
+import sys
 
 from packages.providers.whistle_assets import MANIFEST, sealed_asset
 from packages.providers.whistle_audio import decode_wav
@@ -43,11 +44,49 @@ def transcript(raw):
     return result["text"]
 
 
+def _win32_final_path_for_fd(fd: int):
+    import msvcrt
+    from ctypes import wintypes
+    from pathlib import Path
+
+    from core.platform.fs import is_reparse_point
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetFinalPathNameByHandleW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+    ]
+    k32.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    handle = wintypes.HANDLE(msvcrt.get_osfhandle(fd))
+    size = 1024
+    while True:
+        buf = ctypes.create_unicode_buffer(size)
+        needed = int(k32.GetFinalPathNameByHandleW(handle, buf, size, 0))
+        if needed == 0:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if needed < size:
+            raw = buf.value
+            break
+        size = needed + 1
+    if raw.startswith("\\\\?\\UNC\\"):
+        raw = "\\\\" + raw[8:]
+    elif raw.startswith("\\\\?\\"):
+        raw = raw[4:]
+    library_path = Path(raw)
+    if is_reparse_point(library_path):
+        raise ValueError("Whistle sealed library must not be a reparse point")
+    return library_path
+
+
 class WhistleEngine:
-    def __init__(self, weights, library, workspace, *, enable_streaming=False):
+    def __init__(self, weights, library, workspace, *, enable_streaming=False, stage_root=None):
         if type(enable_streaming) is not bool:
             raise TypeError("Whistle enable_streaming requires a literal bool")
-        import resource
+        resource_mod = None
+        if sys.platform != "win32":
+            import resource as resource_mod
 
         self._stream_enabled = enable_streaming
         self._stream_active = False
@@ -55,15 +94,20 @@ class WhistleEngine:
         self._received_samples = 0
         self._committed_text = ""
         self._stream_started = False
+        asset_kw = {"stage_root": stage_root} if stage_root is not None else {}
         with (
-            sealed_asset(weights, MANIFEST["weights"], workspace) as weight_fd,
-            sealed_asset(library, MANIFEST["library"], workspace) as library_fd,
+            sealed_asset(weights, MANIFEST["weights"], workspace, **asset_kw) as weight_fd,
+            sealed_asset(library, MANIFEST["library"], workspace, **asset_kw) as library_fd,
         ):
-            # File-size limits cover memfd writes too. Prepare the exact sealed
-            # inputs first, then prohibit growth before any native constructor
-            # or needle_load can execute. Failure closes both inputs/refuses load.
-            resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
-            lib = ctypes.CDLL(f"/proc/self/fd/{library_fd}")
+            if sys.platform == "win32":
+                library_path = _win32_final_path_for_fd(library_fd)
+                lib = ctypes.WinDLL(str(library_path))
+            else:
+                # File-size limits cover memfd writes too. Prepare the exact sealed
+                # inputs first, then prohibit growth before any native constructor
+                # or needle_load can execute. Failure closes both inputs/refuses load.
+                resource_mod.setrlimit(resource_mod.RLIMIT_FSIZE, (0, 0))
+                lib = ctypes.CDLL(f"/proc/self/fd/{library_fd}")
             lib.needle_load.argtypes = [ctypes.c_char_p, ctypes.c_uint64]
             lib.needle_load.restype = ctypes.c_int
             lib.needle_transcribe.argtypes = [

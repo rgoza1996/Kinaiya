@@ -2,9 +2,15 @@
 
 import importlib
 import json
+import sys
 from pathlib import Path
 
 import pytest
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Linux installation/distribution tests; see test_windows_distribution.py for Windows",
+)
 
 
 @pytest.fixture(autouse=True)

@@ -6,16 +6,15 @@ rotation cannot retarget that owner, and uncertain cleanup cannot free its slot.
 """
 
 import asyncio
-import fcntl
 import hashlib
 import json
 import os
 import re
 import sqlite3
-import stat
 import uuid
 from pathlib import Path
 
+from core.platform.storage import acquire_sqlite_owner_lock, release_sqlite_owner_lock
 from packages.contracts.converse_models import (
     MAX_MODEL_REVISION,
     ConverseModelChange,
@@ -211,21 +210,7 @@ class ConverseModelSettings:
             self.db = sqlite3.connect(":memory:")
         try:
             if path is not None:
-                # SQLite's transaction locks do not protect operation ownership
-                # between requests. A second native process must not apply a
-                # selection while this process owns inference or late cleanup.
-                fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
-                self._owner_fd = fd
-                info, actual = os.fstat(fd), path.stat(follow_symlinks=False)
-                if (
-                    not stat.S_ISREG(info.st_mode)
-                    or info.st_uid != os.geteuid()
-                    or info.st_nlink != 1
-                    or info.st_mode & 0o077
-                    or (info.st_dev, info.st_ino) != (actual.st_dev, actual.st_ino)
-                ):
-                    raise ValueError("Converse model storage identity changed")
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._owner_fd = acquire_sqlite_owner_lock(path)
             self.db.execute("PRAGMA busy_timeout=500")
             self.db.execute("PRAGMA synchronous=FULL")
             self.db.execute("BEGIN IMMEDIATE")
@@ -238,7 +223,7 @@ class ConverseModelSettings:
         except BaseException:
             self.db.close()
             if self._owner_fd is not None:
-                os.close(self._owner_fd)
+                release_sqlite_owner_lock(self._owner_fd)
                 self._owner_fd = None
             raise
 
@@ -302,7 +287,7 @@ class ConverseModelSettings:
                 self.db.close()
                 self._db_closed = True
             if self._owner_fd is not None:
-                os.close(self._owner_fd)
+                release_sqlite_owner_lock(self._owner_fd)
                 self._owner_fd = None
 
     def _ensure_store(self):

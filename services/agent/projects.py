@@ -2,13 +2,13 @@
 
 import hashlib
 import json
-import sqlite3
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from core.platform.storage import open_protected_sqlite
 
 
 class ProjectConflict(ValueError):
@@ -44,12 +44,11 @@ class ProjectChange(BaseModel):
 
 class Projects:
     def __init__(self, path=None):
-        if path is not None:
-            path = Path(path)
-            path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(str(path) if path is not None else ":memory:")
-        if path is not None:
-            path.chmod(0o600)
+        self.db = open_protected_sqlite(
+            path,
+            None,
+            allow_existing_umask_upgrade=True,
+        )
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.executescript(
             "CREATE TABLE IF NOT EXISTS projects "

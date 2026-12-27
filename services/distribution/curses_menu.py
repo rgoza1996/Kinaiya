@@ -13,7 +13,6 @@ Implements Issue #501:
 
 from __future__ import annotations
 
-import curses
 import os
 import re
 import sys
@@ -22,6 +21,12 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from core.platform.console import (
+    enable_vt100,
+    flush_console_input,
+    is_tui_supported,
+    read_key_nonblocking,
+)
 from services.distribution.installation import InstallError
 
 PASTE_START = "\x1b[200~"
@@ -71,19 +76,8 @@ def sanitize_pasted_input(text: str) -> str:
 
 
 def flush_stdin() -> None:
-    """Drain any pending unread keystrokes from the terminal input buffer.
-
-    curses.endwin() restores terminal modes but leaves buffered keystrokes in the
-    OS queue. Calling tcflush prevents keystrokes typed during or immediately after
-    curses exit from bleeding into subsequent readline() prompts.
-    """
-    try:
-        import termios
-
-        if hasattr(sys.stdin, "fileno"):
-            termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
-    except Exception:
-        pass
+    """Drain any pending unread keystrokes from the terminal input buffer."""
+    flush_console_input()
 
 
 def fuzzy_score(query: str, text: str) -> float | None:
@@ -130,20 +124,8 @@ def fuzzy_score(query: str, text: str) -> float | None:
 
 
 def is_curses_available(tty: Any = None, env: dict[str, str] | None = None) -> bool:
-    """Check if the environment and stream support full-screen curses TUI."""
-    active_env = os.environ if env is None else env
-    if active_env.get("KINAIYA_NO_TUI", "").strip().lower() in {"1", "true", "yes"}:
-        return False
-    term = active_env.get("TERM", "").strip().lower()
-    if not term or term in {"dumb", "unknown", "none"}:
-        return False
-    stream = sys.stdin if tty is None else tty
-    if not hasattr(stream, "isatty"):
-        return False
-    try:
-        return bool(stream.isatty())
-    except Exception:
-        return False
+    """Check if the environment and stream support interactive TUI."""
+    return is_tui_supported(tty, env)
 
 
 @contextmanager
@@ -227,6 +209,8 @@ def _curses_radiolist_screen(
     allow_back: bool = False,
 ) -> int:
     """Internal curses loop for single-choice radiolist."""
+    import curses
+
     try:
         curses.curs_set(0)
     except Exception:
@@ -469,6 +453,8 @@ def _curses_checklist_screen(
     allow_back: bool = False,
 ) -> list[int]:
     """Internal curses loop for multi-choice checklist."""
+    import curses
+
     try:
         curses.curs_set(0)
     except Exception:
@@ -795,6 +781,278 @@ def _line_checklist_fallback(
     return sorted(selected)
 
 
+def _win32_radiolist_screen(
+    title: str,
+    items: list[MenuItem],
+    *,
+    default_index: int = 0,
+    subtitle: str | None = None,
+    allow_back: bool = False,
+) -> int:
+    """Pure-stdlib VT100 + msvcrt interactive radiolist for Windows consoles."""
+    import shutil
+
+    enable_vt100()
+    display_items = list(items)
+    if allow_back and not any(it.value == _GO_BACK_SENTINEL for it in display_items):
+        display_items.append(
+            MenuItem(
+                label="<- Previous step",
+                value=_GO_BACK_SENTINEL,
+                description="Return to previous setup step",
+            )
+        )
+    current_idx = max(0, min(default_index, len(display_items) - 1))
+    search_query = ""
+    search_active = False
+    sys.stdout.write("\x1b[?25l")
+    try:
+        while True:
+            cols, rows = shutil.get_terminal_size((80, 24))
+            if search_query:
+                scored: list[tuple[float, int, MenuItem]] = []
+                for orig_idx, item in enumerate(display_items):
+                    sc = fuzzy_score(search_query, item.label)
+                    if sc is not None:
+                        scored.append((sc, orig_idx, item))
+                scored.sort(key=lambda x: x[0], reverse=True)
+                visible_items = [(orig_idx, item) for _, orig_idx, item in scored]
+            else:
+                visible_items = list(enumerate(display_items))
+
+            current_vis_idx = 0
+            for v_i, (orig_idx, _) in enumerate(visible_items):
+                if orig_idx == current_idx:
+                    current_vis_idx = v_i
+                    break
+
+            buf = ["\x1b[2J\x1b[H", f"\n  \x1b[1;36m{title[: cols - 4]}\x1b[0m\n"]
+            if subtitle:
+                buf.append(f"  \x1b[2m{subtitle[: cols - 4]}\x1b[0m\n")
+            buf.append("\n")
+            if search_active or search_query:
+                buf.append(f"  \x1b[1;33mSearch: {search_query}_\x1b[0m\n\n")
+
+            max_opts = max(1, rows - 8)
+            scroll = max(0, current_vis_idx - max_opts + 1)
+            for v_i in range(scroll, min(len(visible_items), scroll + max_opts)):
+                _, item = visible_items[v_i]
+                is_sel = v_i == current_vis_idx
+                pointer = ">" if is_sel else " "
+                radio = "(*)" if is_sel else "( )"
+                rec = " (recommended)" if item.recommended else ""
+                desc = f" -- {item.description}" if item.description else ""
+                line = f" {pointer} {radio} {item.label}{rec}{desc}"[: cols - 3]
+                if is_sel:
+                    buf.append(f"  \x1b[7;1m{line}\x1b[0m\n")
+                elif item.disabled:
+                    buf.append(f"  \x1b[2m{line}\x1b[0m\n")
+                else:
+                    buf.append(f"  {line}\n")
+            if not visible_items:
+                buf.append("    \x1b[2mNo matching options found\x1b[0m\n")
+            back_hint = "  <-/b back" if allow_back else ""
+            search_hint = "  / search" if not search_active else "  ESC clear search"
+            buf.append(
+                f"\n  \x1b[2mUp/Down/jk navigate  ENTER/SPACE select{back_hint}{search_hint}  q/ESC cancel\x1b[0m\n"
+            )
+            sys.stdout.write("".join(buf))
+            sys.stdout.flush()
+
+            try:
+                key = read_key_nonblocking(60_000)
+            except KeyboardInterrupt:
+                raise MenuCancelled("Menu selection cancelled by user") from None
+            if key is None:
+                continue
+            if search_active:
+                if key in ("\r", "\n"):
+                    search_active = False
+                elif key == "\x1b":
+                    search_query = ""
+                    search_active = False
+                elif key in ("\x08", "\x7f"):
+                    search_query = search_query[:-1]
+                elif len(key) == 1 and 32 <= ord(key) <= 126:
+                    search_query += key
+                continue
+
+            if key in ("UP", "k", "K"):
+                if visible_items:
+                    current_vis_idx = max(0, current_vis_idx - 1)
+                    current_idx = visible_items[current_vis_idx][0]
+            elif key in ("DOWN", "j", "J"):
+                if visible_items:
+                    current_vis_idx = min(len(visible_items) - 1, current_vis_idx + 1)
+                    current_idx = visible_items[current_vis_idx][0]
+            elif key in ("\r", "\n", " ", "RIGHT", "l", "L"):
+                if visible_items:
+                    selected_item = visible_items[current_vis_idx][1]
+                    if not selected_item.disabled:
+                        if selected_item.value == _GO_BACK_SENTINEL:
+                            raise MenuGoBack("User requested step rewind")
+                        return visible_items[current_vis_idx][0]
+            elif allow_back and key in ("LEFT", "h", "H", "b", "B"):
+                raise MenuGoBack("User requested step rewind")
+            elif key == "/":
+                search_active = True
+            elif key in ("q", "Q"):
+                raise MenuCancelled("Menu selection cancelled by user")
+            elif key == "\x1b":
+                nxt = read_key_nonblocking(60)
+                if nxt is None:
+                    if allow_back:
+                        raise MenuGoBack("User requested step rewind via ESC")
+                    raise MenuCancelled("Menu selection cancelled by user via ESC")
+                elif nxt == "[":
+                    seq = read_key_nonblocking(30)
+                    if seq == "A" and visible_items:
+                        current_vis_idx = max(0, current_vis_idx - 1)
+                        current_idx = visible_items[current_vis_idx][0]
+                    elif seq == "B" and visible_items:
+                        current_vis_idx = min(len(visible_items) - 1, current_vis_idx + 1)
+                        current_idx = visible_items[current_vis_idx][0]
+                    elif seq == "D" and allow_back:
+                        raise MenuGoBack("User requested step rewind")
+    finally:
+        sys.stdout.write("\x1b[?25h\x1b[0m\n")
+        sys.stdout.flush()
+
+
+def _win32_checklist_screen(
+    title: str,
+    items: list[MenuItem],
+    *,
+    default_indices: Sequence[int] | None = None,
+    subtitle: str | None = None,
+    allow_back: bool = False,
+) -> list[int]:
+    """Pure-stdlib VT100 + msvcrt interactive checklist for Windows consoles."""
+    import shutil
+
+    enable_vt100()
+    selected_set: set[int] = set(default_indices or [])
+    current_idx = 0
+    search_query = ""
+    search_active = False
+    sys.stdout.write("\x1b[?25l")
+    try:
+        while True:
+            cols, rows = shutil.get_terminal_size((80, 24))
+            if search_query:
+                scored: list[tuple[float, int, MenuItem]] = []
+                for orig_idx, item in enumerate(items):
+                    sc = fuzzy_score(search_query, item.label)
+                    if sc is not None:
+                        scored.append((sc, orig_idx, item))
+                scored.sort(key=lambda x: x[0], reverse=True)
+                visible_items = [(orig_idx, item) for _, orig_idx, item in scored]
+            else:
+                visible_items = list(enumerate(items))
+
+            current_vis_idx = 0
+            for v_i, (orig_idx, _) in enumerate(visible_items):
+                if orig_idx == current_idx:
+                    current_vis_idx = v_i
+                    break
+
+            buf = ["\x1b[2J\x1b[H", f"\n  \x1b[1;36m{title[: cols - 4]}\x1b[0m\n"]
+            if subtitle:
+                buf.append(f"  \x1b[2m{subtitle[: cols - 4]}\x1b[0m\n")
+            buf.append("\n")
+            if search_active or search_query:
+                buf.append(f"  \x1b[1;33mSearch: {search_query}_\x1b[0m\n\n")
+
+            max_opts = max(1, rows - 8)
+            scroll = max(0, current_vis_idx - max_opts + 1)
+            for v_i in range(scroll, min(len(visible_items), scroll + max_opts)):
+                orig_idx, item = visible_items[v_i]
+                is_cursor = v_i == current_vis_idx
+                is_checked = orig_idx in selected_set
+                pointer = ">" if is_cursor else " "
+                box = "[x]" if is_checked else "[ ]"
+                rec = " (recommended)" if item.recommended else ""
+                desc = f" -- {item.description}" if item.description else ""
+                line = f" {pointer} {box} {item.label}{rec}{desc}"[: cols - 3]
+                if is_cursor:
+                    buf.append(f"  \x1b[7;1m{line}\x1b[0m\n")
+                elif item.disabled:
+                    buf.append(f"  \x1b[2m{line}\x1b[0m\n")
+                else:
+                    buf.append(f"  {line}\n")
+            if not visible_items:
+                buf.append("    \x1b[2mNo matching options found\x1b[0m\n")
+            back_hint = "  <-/b back" if allow_back else ""
+            search_hint = "  / search" if not search_active else "  ESC clear search"
+            buf.append(
+                f"\n  \x1b[2mUp/Down/jk navigate  SPACE toggle  ENTER confirm{back_hint}{search_hint}  q/ESC cancel\x1b[0m\n"
+            )
+            sys.stdout.write("".join(buf))
+            sys.stdout.flush()
+
+            try:
+                key = read_key_nonblocking(60_000)
+            except KeyboardInterrupt:
+                raise MenuCancelled("Menu selection cancelled by user") from None
+            if key is None:
+                continue
+            if search_active:
+                if key in ("\r", "\n"):
+                    search_active = False
+                elif key == "\x1b":
+                    search_query = ""
+                    search_active = False
+                elif key in ("\x08", "\x7f"):
+                    search_query = search_query[:-1]
+                elif len(key) == 1 and 32 <= ord(key) <= 126:
+                    search_query += key
+                continue
+
+            if key in ("UP", "k", "K"):
+                if visible_items:
+                    current_vis_idx = max(0, current_vis_idx - 1)
+                    current_idx = visible_items[current_vis_idx][0]
+            elif key in ("DOWN", "j", "J"):
+                if visible_items:
+                    current_vis_idx = min(len(visible_items) - 1, current_vis_idx + 1)
+                    current_idx = visible_items[current_vis_idx][0]
+            elif key == " ":
+                if visible_items:
+                    orig_idx, item = visible_items[current_vis_idx]
+                    if not item.disabled:
+                        if orig_idx in selected_set:
+                            selected_set.remove(orig_idx)
+                        else:
+                            selected_set.add(orig_idx)
+            elif key in ("\r", "\n"):
+                return sorted(selected_set)
+            elif allow_back and key in ("LEFT", "h", "H", "b", "B"):
+                raise MenuGoBack("User requested step rewind")
+            elif key == "/":
+                search_active = True
+            elif key in ("q", "Q"):
+                raise MenuCancelled("Menu selection cancelled by user")
+            elif key == "\x1b":
+                nxt = read_key_nonblocking(60)
+                if nxt is None:
+                    if allow_back:
+                        raise MenuGoBack("User requested step rewind via ESC")
+                    raise MenuCancelled("Menu selection cancelled by user via ESC")
+                elif nxt == "[":
+                    seq = read_key_nonblocking(30)
+                    if seq == "A" and visible_items:
+                        current_vis_idx = max(0, current_vis_idx - 1)
+                        current_idx = visible_items[current_vis_idx][0]
+                    elif seq == "B" and visible_items:
+                        current_vis_idx = min(len(visible_items) - 1, current_vis_idx + 1)
+                        current_idx = visible_items[current_vis_idx][0]
+                    elif seq == "D" and allow_back:
+                        raise MenuGoBack("User requested step rewind")
+    finally:
+        sys.stdout.write("\x1b[?25h\x1b[0m\n")
+        sys.stdout.flush()
+
+
 def curses_radiolist(
     title: str,
     options: Sequence[str | MenuItem],
@@ -823,6 +1081,20 @@ def curses_radiolist(
             subtitle=subtitle,
             allow_back=allow_back,
         )
+
+    if sys.platform == "win32":
+        try:
+            return _win32_radiolist_screen(
+                title,
+                items,
+                default_index=default_index,
+                subtitle=subtitle,
+                allow_back=allow_back,
+            )
+        finally:
+            flush_stdin()
+
+    import curses
 
     try:
         with _ensure_stdin_tty(active_tty):
@@ -866,6 +1138,20 @@ def curses_checklist(
             subtitle=subtitle,
             allow_back=allow_back,
         )
+
+    if sys.platform == "win32":
+        try:
+            return _win32_checklist_screen(
+                title,
+                items,
+                default_indices=default_indices,
+                subtitle=subtitle,
+                allow_back=allow_back,
+            )
+        finally:
+            flush_stdin()
+
+    import curses
 
     try:
         with _ensure_stdin_tty(active_tty):

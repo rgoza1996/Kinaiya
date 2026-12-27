@@ -7,19 +7,30 @@ The protected Session owner alone constructs principals and binds connections.
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import hashlib
 import hmac
 import os
 import re
 import secrets
 import stat
+import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from fastapi import WebSocket
 
+from core.platform.fs import (
+    file_identity,
+    fsync_dir,
+    is_reparse_point,
+    open_dir_nofollow,
+    open_nofollow,
+    pread_fd,
+    stat_nofollow,
+)
+from core.platform.locking import lock_fd
+from core.platform.security import harden_owner_only, verify_owner_only
 from packages.contracts import media
 
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -114,12 +125,16 @@ class MediaGrantKeyStore:
             for root, _ in self._excluded_roots:
                 if path == root or root in path.parents:
                     refuse("denied")
-            current = self._open_directory(Path("/"))
-            for component in path.parent.parts[1:]:
-                current = self._open_directory(component, current.fd)
-            parent = os.fstat(current.fd)
-            if parent.st_uid != os.geteuid() or stat.S_IMODE(parent.st_mode) != 0o700:
-                refuse("unavailable")
+            if sys.platform == "win32":
+                current = self._open_directory(path.parent)
+                verify_owner_only(current.fd, is_dir=True, label=str(path.parent))
+            else:
+                current = self._open_directory(Path("/"))
+                for component in path.parent.parts[1:]:
+                    current = self._open_directory(component, current.fd)
+                parent = os.fstat(current.fd)
+                if parent.st_uid != os.geteuid() or stat.S_IMODE(parent.st_mode) != 0o700:
+                    refuse("unavailable")
             excluded = {identity for _, identity in self._excluded_roots}
             if any(identity in excluded for _, _, _, identity in self._directories):
                 refuse("denied")
@@ -127,19 +142,25 @@ class MediaGrantKeyStore:
             owner = _KeyDescriptor()
             self._owners.append(owner)  # Before acquisition, including uncertain opens.
             created = False
-            flags = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
             try:
-                owner.fd = os.open(
-                    path.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | flags, 0o600, dir_fd=current.fd
+                owner.fd = open_nofollow(
+                    path.name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=current.fd
                 )
                 created = True
             except FileExistsError:
-                owner.fd = os.open(path.name, os.O_RDONLY | flags, dir_fd=current.fd)
-            fcntl.flock(owner.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                owner.fd = open_nofollow(
+                    path.name, os.O_RDONLY, 0o600, dir_fd=current.fd, share_for_replace=True
+                )
+            if created:
+                harden_owner_only(owner.fd, is_dir=False)
+            verify_owner_only(owner.fd, is_dir=False, label=path.name)
+            lock_fd(owner.fd, exclusive=True, nonblocking=True)
             info = os.fstat(owner.fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 refuse()
-            if stat.S_IMODE(info.st_mode) != 0o600:
+            if sys.platform != "win32" and (
+                info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600
+            ):
                 refuse()
             if created:
                 key = secrets.token_bytes(32)
@@ -150,11 +171,11 @@ class MediaGrantKeyStore:
                         refuse()
                     offset += count
                 os.fsync(owner.fd)
-                os.fsync(current.fd)
+                fsync_dir(current.fd)
             info = os.fstat(owner.fd)
             if info.st_size != 32:
                 refuse()
-            raw = os.pread(owner.fd, 33, 0)
+            raw = pread_fd(owner.fd, 33, 0)
             if len(raw) != 32:
                 refuse()
             self._file = owner
@@ -182,27 +203,32 @@ class MediaGrantKeyStore:
     @staticmethod
     def _native_root(value):
         root = Path(value)
-        if not root.is_absolute() or ".." in root.parts:
+        if not root.is_absolute() or ".." in root.parts or is_reparse_point(root):
             refuse("bad_packet")
         if root.resolve(strict=True) != root:
             refuse()
-        info = root.stat(follow_symlinks=False)
-        if not stat.S_ISDIR(info.st_mode):
-            refuse()
-        return root, (info.st_dev, info.st_ino)
+        fd = open_dir_nofollow(root)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISDIR(info.st_mode):
+                refuse()
+            return root, file_identity(fd)
+        finally:
+            os.close(fd)
 
     def _open_directory(self, name, parent=None):
         owner = _KeyDescriptor()
         self._owners.append(owner)
-        owner.fd = os.open(
-            name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent
-        )
+        owner.fd = open_dir_nofollow(name, dir_fd=parent)
         info = os.fstat(owner.fd)
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid not in {0, os.geteuid()}:
+        if sys.platform != "win32":
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid not in {0, os.geteuid()}:
+                refuse()
+            if info.st_mode & 0o022 and not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX):
+                refuse()
+        elif not stat.S_ISDIR(info.st_mode):
             refuse()
-        if info.st_mode & 0o022 and not (info.st_uid == 0 and info.st_mode & stat.S_ISVTX):
-            refuse()
-        self._directories.append((owner, parent, name, (info.st_dev, info.st_ino)))
+        self._directories.append((owner, parent, name, file_identity(owner.fd)))
         return owner
 
     def _check(self):
@@ -214,32 +240,34 @@ class MediaGrantKeyStore:
                 refuse()
         for owner, parent, name, identity in self._directories:
             held = os.fstat(owner.fd)
-            linked = os.stat(name, dir_fd=parent, follow_symlinks=False)
-            if (
-                not stat.S_ISDIR(linked.st_mode)
-                or (held.st_dev, held.st_ino) != identity
-                or (linked.st_dev, linked.st_ino) != identity
-                or held.st_uid not in {0, os.geteuid()}
-                or held.st_mode & 0o022
-                and not (held.st_uid == 0 and held.st_mode & stat.S_ISVTX)
-            ):
+            linked = stat_nofollow(name, dir_fd=parent)
+            if not stat.S_ISDIR(linked.st_mode) or file_identity(owner.fd) != identity:
                 self._unknown = True
                 refuse()
+            if sys.platform != "win32":
+                if (
+                    (linked.st_dev, linked.st_ino) != identity
+                    or held.st_uid not in {0, os.geteuid()}
+                    or held.st_mode & 0o022
+                    and not (held.st_uid == 0 and held.st_mode & stat.S_ISVTX)
+                ):
+                    self._unknown = True
+                    refuse()
             if identity in {pinned for _, pinned in self._excluded_roots}:
                 self._unknown = True
                 refuse("denied")
-        parent_info = os.fstat(self._parent.fd)
-        if parent_info.st_uid != os.geteuid() or stat.S_IMODE(parent_info.st_mode) != 0o700:
+        try:
+            verify_owner_only(self._parent.fd, is_dir=True, label="media key parent")
+            verify_owner_only(self._file.fd, is_dir=False, label="media key")
+        except PermissionError:
             self._unknown = True
             refuse()
         info = os.fstat(self._file.fd)
-        current = os.stat(self._name, dir_fd=self._parent.fd, follow_symlinks=False)
+        current = stat_nofollow(self._name, dir_fd=self._parent.fd)
         if (
             self._identity(info) != self._stamp
             or self._identity(current) != self._stamp
-            or stat.S_IMODE(info.st_mode) != 0o600
             or info.st_nlink != 1
-            or info.st_uid != os.geteuid()
         ):
             self._unknown = True
             refuse()

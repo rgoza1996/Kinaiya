@@ -334,192 +334,203 @@ class _LibraryWorkspaceState extends State<LibraryWorkspace> {
         : 'Generated Media';
     final pending = _pending;
     return Material(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.all(24),
-        child: Align(
-          alignment: Alignment.topLeft,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 1200),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        title,
-                        style: Theme.of(context).textTheme.headlineMedium,
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: 'Refresh records',
-                      onPressed: connected && !_loading
-                          ? () => _refresh()
-                          : null,
-                      icon: const Icon(Icons.refresh),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  _isProjects
-                      ? 'Organize Agent sessions into projects.'
-                      : 'Outputs recorded by Agent. Creation times use your local time.',
-                ),
-                const SizedBox(height: 20),
-                TextField(
-                  controller: _search,
-                  onChanged: (_) => setState(() {}),
-                  decoration: InputDecoration(
-                    prefixIcon: const Icon(Icons.search),
-                    labelText: _isProjects
-                        ? 'Search projects'
-                        : 'Search loaded outputs',
-                  ),
-                ),
-                if (_isProjects) ...[
-                  const SizedBox(height: 16),
-                  Wrap(
-                    spacing: 12,
-                    runSpacing: 12,
-                    crossAxisAlignment: WrapCrossAlignment.center,
+      child: SafeArea(
+        top: false,
+        left: false,
+        right: false,
+        bottom: true,
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: Align(
+            alignment: Alignment.topLeft,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 1200),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
                     children: [
-                      SizedBox(
-                        width: 320,
-                        child: TextField(
-                          controller: _name,
-                          maxLength: 120,
-                          decoration: const InputDecoration(
-                            labelText: 'Project name',
-                          ),
-                          onChanged: (_) => setState(() {}),
+                      Expanded(
+                        child: Text(
+                          title,
+                          style: Theme.of(context).textTheme.headlineMedium,
                         ),
                       ),
-                      FilledButton.icon(
-                        onPressed:
-                            !connected ||
-                                pending != null ||
-                                _name.text.trim().isEmpty
-                            ? null
-                            : () => _change({
-                                'operation': 'create',
-                                'name': _name.text.trim(),
-                              }),
-                        icon: const Icon(Icons.add),
-                        label: const Text('Create project'),
+                      IconButton(
+                        tooltip: 'Refresh records',
+                        onPressed: connected && !_loading
+                            ? () => _refresh()
+                            : null,
+                        icon: const Icon(Icons.refresh),
                       ),
                     ],
                   ),
-                  if (pending != null) ...[
-                    const SizedBox(height: 12),
-                    if (pending.inFlight > 0) const LinearProgressIndicator(),
-                    Text(pending.notice ?? 'Saving project change…'),
-                    if (pending.notice != null)
-                      Align(
-                        alignment: Alignment.centerLeft,
-                        child: OutlinedButton(
-                          onPressed: !connected || pending.inFlight >= 2
-                              ? null
-                              : () => _send(widget.state.client!, pending),
-                          child: const Text('Retry same request'),
-                        ),
-                      ),
-                  ],
-                ],
-                const SizedBox(height: 20),
-                if (!connected)
-                  const Text('Connect to your host to read these records.'),
-                if (_loading) const LinearProgressIndicator(),
-                if (_error != null)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 12),
-                    child: Text(_error!),
-                  ),
-                if (_notice != null)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 12),
-                    child: Text(_notice!),
-                  ),
-                if (connected &&
-                    !_loading &&
-                    _error == null &&
-                    (_isProjects ? _projects.isEmpty : _outputs.isEmpty))
+                  const SizedBox(height: 8),
                   Text(
                     _isProjects
-                        ? 'No projects yet. Create one to group Agent sessions.'
-                        : 'No generated outputs in the loaded records.',
+                        ? 'Organize Agent sessions into projects.'
+                        : 'Outputs recorded by Agent. Creation times use your local time.',
                   ),
-                if (_isProjects) ...projects.map(_project),
-                if (!_isProjects && outputs.isNotEmpty)
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: DataTable(
-                      columns: const [
-                        DataColumn(label: Text('Name')),
-                        DataColumn(label: Text('File type')),
-                        DataColumn(label: Text('Created')),
-                        DataColumn(label: Text('Workspace')),
-                        DataColumn(label: Text('Source')),
-                      ],
-                      rows: [
-                        for (final output in outputs)
-                          DataRow(
-                            cells: [
-                              DataCell(
-                                Tooltip(
-                                  message:
-                                      output.path ??
-                                      'Historical output with unknown workspace. No current-root path is inferred.',
-                                  child: Text(output.name),
-                                ),
-                              ),
-                              DataCell(Text(output.type)),
-                              DataCell(Text(_date(output.createdAt))),
-                              DataCell(
-                                Tooltip(
-                                  message: output.workspacePin == null
-                                      ? 'This historical record has no workspace identity. It is metadata only; no file is opened or resolved against the current root.'
-                                      : 'Workspace ${output.workspacePin!.workspaceId}\nRoot identity ${output.workspacePin!.rootIdentity}\nRevision ${output.workspacePin!.revision} · ${output.workspacePin!.source}\nRecorded path ${output.path}\nThis is receipt metadata, not a check that the file still exists.',
-                                  child: Text(switch (output.workspaceStatus) {
-                                    'current' => 'Matches active identity',
-                                    'historical' =>
-                                      'Recorded workspace identity',
-                                    _ => 'Workspace unknown',
-                                  }),
-                                ),
-                              ),
-                              DataCell(
-                                TextButton(
-                                  onPressed: () =>
-                                      _openSession(output.sessionId),
-                                  child: const Text('Open Agent session'),
-                                ),
-                              ),
-                            ],
-                          ),
-                      ],
+                  const SizedBox(height: 20),
+                  TextField(
+                    controller: _search,
+                    onChanged: (_) => setState(() {}),
+                    decoration: InputDecoration(
+                      prefixIcon: const Icon(Icons.search),
+                      labelText: _isProjects
+                          ? 'Search projects'
+                          : 'Search loaded outputs',
                     ),
                   ),
-                if (_cursor != null &&
-                    connected &&
-                    _outputs.length < 2000 &&
-                    _projects.length < 500)
+                  if (_isProjects) ...[
+                    const SizedBox(height: 16),
+                    Wrap(
+                      spacing: 12,
+                      runSpacing: 12,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        SizedBox(
+                          width: 320,
+                          child: TextField(
+                            controller: _name,
+                            maxLength: 120,
+                            decoration: const InputDecoration(
+                              labelText: 'Project name',
+                            ),
+                            onChanged: (_) => setState(() {}),
+                          ),
+                        ),
+                        FilledButton.icon(
+                          onPressed:
+                              !connected ||
+                                  pending != null ||
+                                  _name.text.trim().isEmpty
+                              ? null
+                              : () => _change({
+                                  'operation': 'create',
+                                  'name': _name.text.trim(),
+                                }),
+                          icon: const Icon(Icons.add),
+                          label: const Text('Create project'),
+                        ),
+                      ],
+                    ),
+                    if (pending != null) ...[
+                      const SizedBox(height: 12),
+                      if (pending.inFlight > 0)
+                        const LinearProgressIndicator(),
+                      Text(pending.notice ?? 'Saving project change…'),
+                      if (pending.notice != null)
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: OutlinedButton(
+                            onPressed: !connected || pending.inFlight >= 2
+                                ? null
+                                : () => _send(widget.state.client!, pending),
+                            child: const Text('Retry same request'),
+                          ),
+                        ),
+                    ],
+                  ],
+                  const SizedBox(height: 20),
+                  if (!connected)
+                    const Text('Connect to your host to read these records.'),
+                  if (_loading) const LinearProgressIndicator(),
+                  if (_error != null)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      child: Text(_error!),
+                    ),
+                  if (_notice != null)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      child: Text(_notice!),
+                    ),
+                  if (connected &&
+                      !_loading &&
+                      _error == null &&
+                      (_isProjects ? _projects.isEmpty : _outputs.isEmpty))
+                    Text(
+                      _isProjects
+                          ? 'No projects yet. Create one to group Agent sessions.'
+                          : 'No generated outputs in the loaded records.',
+                    ),
+                  if (_isProjects) ...projects.map(_project),
+                  if (!_isProjects && outputs.isNotEmpty)
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: DataTable(
+                        columns: const [
+                          DataColumn(label: Text('Name')),
+                          DataColumn(label: Text('File type')),
+                          DataColumn(label: Text('Created')),
+                          DataColumn(label: Text('Workspace')),
+                          DataColumn(label: Text('Source')),
+                        ],
+                        rows: [
+                          for (final output in outputs)
+                            DataRow(
+                              cells: [
+                                DataCell(
+                                  Tooltip(
+                                    message:
+                                        output.path ??
+                                        'Historical output with unknown workspace. No current-root path is inferred.',
+                                    child: Text(output.name),
+                                  ),
+                                ),
+                                DataCell(Text(output.type)),
+                                DataCell(Text(_date(output.createdAt))),
+                                DataCell(
+                                  Tooltip(
+                                    message: output.workspacePin == null
+                                        ? 'This historical record has no workspace identity. It is metadata only; no file is opened or resolved against the current root.'
+                                        : 'Workspace ${output.workspacePin!.workspaceId}\nRoot identity ${output.workspacePin!.rootIdentity}\nRevision ${output.workspacePin!.revision} · ${output.workspacePin!.source}\nRecorded path ${output.path}\nThis is receipt metadata, not a check that the file still exists.',
+                                    child: Text(
+                                      switch (output.workspaceStatus) {
+                                        'current' => 'Matches active identity',
+                                        'historical' =>
+                                          'Recorded workspace identity',
+                                        _ => 'Workspace unknown',
+                                      },
+                                    ),
+                                  ),
+                                ),
+                                DataCell(
+                                  TextButton(
+                                    onPressed: () =>
+                                        _openSession(output.sessionId),
+                                    child: const Text('Open Agent session'),
+                                  ),
+                                ),
+                              ],
+                            ),
+                        ],
+                      ),
+                    ),
+                  if (_cursor != null &&
+                      connected &&
+                      _outputs.length < 2000 &&
+                      _projects.length < 500)
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton(
+                        onPressed: _loading
+                            ? null
+                            : () => _refresh(more: true),
+                        child: const Text('Load more records'),
+                      ),
+                    ),
                   Align(
                     alignment: Alignment.centerLeft,
-                    child: TextButton(
-                      onPressed: _loading ? null : () => _refresh(more: true),
-                      child: const Text('Load more records'),
+                    child: TextButton.icon(
+                      onPressed: widget.onOpenAgent,
+                      icon: const Icon(Icons.chat_bubble_outline),
+                      label: const Text('Open Agent Chat'),
                     ),
                   ),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: TextButton.icon(
-                    onPressed: widget.onOpenAgent,
-                    icon: const Icon(Icons.chat_bubble_outline),
-                    label: const Text('Open Agent Chat'),
-                  ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),

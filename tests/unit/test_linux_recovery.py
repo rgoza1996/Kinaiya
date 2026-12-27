@@ -2,11 +2,17 @@
 
 import hashlib
 import io
+import sys
 import tarfile
 from pathlib import Path
 
 import pytest
-from test_linux_distribution import (  # noqa: F401
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Linux tar/installation recovery tests; see test_windows_lifecycle.py for Windows",
+)
+from test_linux_distribution import (  # noqa: E402, F401
     archive_release,
     distribution,
     linux_directory_links_on_windows,

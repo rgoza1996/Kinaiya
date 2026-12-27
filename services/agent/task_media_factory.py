@@ -11,13 +11,14 @@ import asyncio
 import hashlib
 import json
 import os
-import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, field_validator, model_validator
 
+from core.platform.fs import file_identity, open_dir_nofollow, open_nofollow
+from core.platform.security import verify_owner_only
 from packages.contracts.agent_media import (
     MAX_SOURCE_BYTES,
     Digest,
@@ -129,23 +130,13 @@ def _owner_plan(path, workspace):
             raise MediaEnrollmentError()
         if path.is_relative_to(workspace):
             raise MediaEnrollmentError()
-        parent = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
-        for part in path.parts[1:-1]:
-            following = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-            os.close(parent)
-            parent = following
-        directory = os.fstat(parent)
-        if directory.st_uid != os.getuid() or stat.S_IMODE(directory.st_mode) != 0o700:
-            raise MediaEnrollmentError()
-        descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        parent = open_dir_nofollow(path.parent)
+        verify_owner_only(parent, is_dir=True, label="Media enrollment directory")
+        descriptor = open_nofollow(path.name, os.O_RDONLY, dir_fd=parent, share_for_replace=True)
+        verify_owner_only(descriptor, is_dir=False, label="Media enrollment plan")
         before = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(before.st_mode)
-            or before.st_uid != os.getuid()
-            or before.st_nlink != 1
-            or stat.S_IMODE(before.st_mode) != 0o600
-            or not 1 <= before.st_size <= 65536
-        ):
+        before_id = file_identity(descriptor)
+        if not 1 <= before.st_size <= 65536:
             raise MediaEnrollmentError()
         chunks, size = [], 0
         while chunk := os.read(descriptor, min(65536, 65537 - size)):
@@ -154,7 +145,8 @@ def _owner_plan(path, workspace):
             if size > 65536:
                 raise MediaEnrollmentError()
         after = os.fstat(descriptor)
-        if _identity(before) != _identity(after) or size != before.st_size:
+        after_id = file_identity(descriptor)
+        if before_id != after_id or size != before.st_size:
             raise MediaEnrollmentError()
         raw = b"".join(chunks)
         # Reject duplicate keys before the strict JSON-mode tuple validation.

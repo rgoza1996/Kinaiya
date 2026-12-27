@@ -3,11 +3,19 @@
 import hashlib
 import json
 import os
-import resource
+import sys
 from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
+
+if sys.platform == "win32":
+    pytest.skip(
+        "Linux memfd/bwrap/resource GGUF worker tests; see test_windows_phase2_resources.py for Windows",
+        allow_module_level=True,
+    )
+
+import resource
 
 from packages.providers import gguf_assets, gguf_worker
 
