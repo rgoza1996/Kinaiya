@@ -263,7 +263,7 @@ jobs:
           python scripts/ci/run_unprivileged_windows.py `
             --setup-ci-user $credsFile `
             --work-temp $unprivTemp `
-            --grant-rx $env:GITHUB_WORKSPACE `
+            --grant-full $env:GITHUB_WORKSPACE `
             --grant-full $env:pythonLocation `
             --grant-rw $setupBuildDir
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

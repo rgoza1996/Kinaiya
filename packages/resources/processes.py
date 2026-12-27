@@ -37,6 +37,7 @@ import re
 import secrets
 import signal
 import sys
+import sysconfig
 import time
 import weakref
 from collections.abc import Awaitable, Callable, Mapping
@@ -1554,14 +1555,55 @@ class WorkerManager:
         managed.leader_starttime = None
         nonce = secrets.token_hex(16)
         bootstrap = _bootstrap_path()
+        bootstrap_python = sys.executable
+        child_argv = list(spec.argv)
+        child_env = spec.child_env()
+        extra_ro_dirs = list(spec.sandbox_ro_dirs)
+        if spec.sandbox_profile is not None and os.path.normcase(
+            os.path.abspath(sys.prefix)
+        ) != os.path.normcase(os.path.abspath(sys.base_prefix)):
+            base_py = os.path.abspath(os.path.join(sys.base_prefix, "python.exe"))
+            if os.path.isfile(base_py):
+                bootstrap_python = base_py
+                if child_argv and os.path.normcase(
+                    os.path.abspath(child_argv[0])
+                ) == os.path.normcase(os.path.abspath(sys.executable)):
+                    child_argv[0] = base_py
+                site_dirs: list[str] = []
+                for key in ("purelib", "platlib"):
+                    p = sysconfig.get_path(key)
+                    if p and os.path.isdir(p):
+                        ap = os.path.abspath(p)
+                        if not any(
+                            os.path.normcase(ap) == os.path.normcase(existing)
+                            for existing in site_dirs
+                        ):
+                            site_dirs.append(ap)
+                if site_dirs:
+                    existing_pp = [
+                        p for p in child_env.get("PYTHONPATH", "").split(os.pathsep) if p
+                    ]
+                    merged_pp = list(existing_pp)
+                    for sd in site_dirs:
+                        if not any(
+                            os.path.normcase(sd) == os.path.normcase(ep) for ep in merged_pp
+                        ):
+                            merged_pp.append(sd)
+                    child_env["PYTHONPATH"] = os.pathsep.join(merged_pp)
+                venv_prefix = Path(os.path.abspath(sys.prefix))
+                if venv_prefix.is_dir() and not any(
+                    os.path.normcase(str(venv_prefix)) == os.path.normcase(os.path.abspath(d))
+                    for d in extra_ro_dirs
+                ):
+                    extra_ro_dirs.append(venv_prefix)
         try:
             raw = json.dumps(
                 {
                     "nonce": nonce,
                     "parent_pid": os.getpid(),
-                    "argv": list(spec.argv),
+                    "argv": child_argv,
                     "cwd": str(spec.cwd),
-                    "env": spec.child_env(),
+                    "env": child_env,
                 },
                 separators=(",", ":"),
             ).encode("utf-8")
@@ -1589,7 +1631,7 @@ class WorkerManager:
             )
             h_proc, h_thread, pid, _ = spawn_suspended_process(
                 [
-                    sys.executable,
+                    bootstrap_python,
                     bootstrap,
                     "--win32-pipes",
                     str(grant_r),
@@ -1598,13 +1640,13 @@ class WorkerManager:
                     BOOTSTRAP_ENTRY_FLAG,
                 ],
                 cwd=spec.cwd,
-                env=spec.child_env(),
+                env=child_env,
                 inherit_handles=(grant_r, config_r),
                 stdin_handle=stdin_nul,
                 stdout_handle=stdout_w,
                 stderr_handle=stderr_w,
                 appcontainer_profile=spec.sandbox_profile,
-                appcontainer_ro_dirs=spec.sandbox_ro_dirs,
+                appcontainer_ro_dirs=tuple(extra_ro_dirs),
                 appcontainer_rw_dirs=spec.sandbox_rw_dirs,
                 appcontainer_ro_files=spec.sandbox_ro_files,
             )

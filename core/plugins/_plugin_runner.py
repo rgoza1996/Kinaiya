@@ -16,6 +16,7 @@ import importlib
 import json
 import os
 import sys
+import tempfile
 import types
 
 
@@ -171,7 +172,14 @@ def main() -> int:
         except Exception:
             pass
         old_stdout, old_stderr = sys.stdout, sys.stderr
-        devnull = os.open(os.devnull, os.O_WRONLY)
+        sink_file = None
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except PermissionError:
+            if sys.platform != "win32":
+                raise
+            sink_file = tempfile.TemporaryFile(mode="w+b", dir=os.getcwd())
+            devnull = sink_file.fileno()
         os.dup2(devnull, 1)
         os.dup2(devnull, 2)
         sys.stdout = os.fdopen(os.dup(devnull), "w")
@@ -195,7 +203,10 @@ def main() -> int:
             sys.stdout, sys.stderr = old_stdout, old_stderr
             os.dup2(saved_out, 1)
             os.dup2(saved_err, 2)
-            os.close(devnull)
+            if sink_file is not None:
+                sink_file.close()
+            else:
+                os.close(devnull)
         try:
             json.dumps(result)
         except (TypeError, ValueError) as exc:

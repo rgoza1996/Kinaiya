@@ -1128,14 +1128,28 @@ bool RunStepAAppContainerProbe(const PythonCandidate& python,
     return false;
   }
 
-  // 3. Negative network socket probe
-  DWORD rc3 = 0;
+  // 3. Negative network socket probe (explicit OSError check matching win32_sandbox.py;
+  // avoids Python 3.13+ `<string>` traceback source lines tripping sentinel checks)
+  DWORD rc3 = 1;
   std::string out3;
-  bool launched3 = RunInAppContainer(
-      ac_sid, python.executable,
-      {L"-c", L"import socket; socket.create_connection(('127.0.0.1', 80), 1); print('ESCAPED')"},
-      work_dir, env_block, rc3, out3);
-  if (!launched3 || rc3 == 0 || out3.find("ESCAPED") != std::string::npos) {
+  const std::wstring socket_cmd =
+      L"import socket, sys\n"
+      L"for target in (('1.1.1.1', 80), ('127.0.0.1', 80)):\n"
+      L"    try:\n"
+      L"        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+      L"        s.settimeout(0.3)\n"
+      L"        s.connect(target)\n"
+      L"        s.close()\n"
+      L"        print('SOCKET_' + 'ALLOWED', target)\n"
+      L"        sys.exit(1)\n"
+      L"    except OSError:\n"
+      L"        pass\n"
+      L"print('SOCKET_' + 'DENIED')\n"
+      L"sys.exit(0)\n";
+  bool launched3 = RunInAppContainer(ac_sid, python.executable, {L"-c", socket_cmd},
+                                     work_dir, env_block, rc3, out3);
+  if (!launched3 || rc3 != 0 || out3.find("SOCKET_DENIED") == std::string::npos ||
+      out3.find("SOCKET_ALLOWED") != std::string::npos) {
     cleanup();
     error_out = "Win32 AppContainer negative network socket probe failed (launched=" +
                 std::string(launched3 ? "true" : "false") +

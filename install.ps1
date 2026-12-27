@@ -258,6 +258,7 @@ from ctypes import wintypes
 import hashlib
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import uuid
@@ -272,10 +273,15 @@ STARTF_USESTDHANDLES = 0x00000100
 EXTENDED_STARTUPINFO_PRESENT = 0x00080000
 CREATE_NO_WINDOW = 0x08000000
 CREATE_UNICODE_ENVIRONMENT = 0x00000400
+PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
 PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = 0x00020009
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 
+GENERIC_READ = 0x80000000
+FILE_SHARE_READ = 0x00000001
+FILE_SHARE_WRITE = 0x00000002
+OPEN_EXISTING = 3
 SE_FILE_OBJECT = 1
 OWNER_SECURITY_INFORMATION = 0x00000001
 DACL_SECURITY_INFORMATION = 0x00000004
@@ -283,7 +289,9 @@ PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
 ACL_REVISION = 2
 FILE_ALL_ACCESS = 0x001F01FF
 FILE_GENERIC_READ = 0x00120089
+FILE_GENERIC_WRITE = 0x00120116
 FILE_GENERIC_EXECUTE = 0x001200A0
+DELETE = 0x00010000
 OBJECT_INHERIT_ACE = 0x01
 CONTAINER_INHERIT_ACE = 0x02
 
@@ -402,6 +410,8 @@ advapi32.SetEntriesInAclW.restype = wintypes.DWORD
 
 kernel32.GetCurrentProcess.argtypes = []
 kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(SECURITY_ATTRIBUTES), wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+kernel32.CreateFileW.restype = wintypes.HANDLE
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 kernel32.CloseHandle.restype = wintypes.BOOL
 kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
@@ -492,7 +502,7 @@ def harden_owner_only(path_str, user_sid_bytes):
     if rc != 0:
         raise ctypes.WinError(rc)
 
-def grant_ac_rx_if_user_writable(path_str, ac_sid):
+def grant_ac_access_if_user_writable(path_str, ac_sid, access_mask):
     sys_root = os.path.normcase(os.path.abspath(os.environ.get("SystemRoot", r"C:\Windows")))
     pf = os.path.normcase(os.path.abspath(os.environ.get("ProgramFiles", r"C:\Program Files")))
     pfx = os.path.normcase(os.path.abspath(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")))
@@ -508,7 +518,7 @@ def grant_ac_rx_if_user_writable(path_str, ac_sid):
             return False
         try:
             ea = EXPLICIT_ACCESS_FULL_W()
-            ea.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
+            ea.grfAccessPermissions = access_mask
             ea.grfAccessMode = 1  # GRANT_ACCESS
             ea.grfInheritance = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
             ea.Trustee.pMultipleTrustee = None
@@ -528,6 +538,12 @@ def grant_ac_rx_if_user_writable(path_str, ac_sid):
         finally:
             if sd.value:
                 kernel32.LocalFree(sd)
+
+def grant_ac_rx_if_user_writable(path_str, ac_sid):
+    return grant_ac_access_if_user_writable(path_str, ac_sid, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)
+
+def grant_ac_rw_if_user_writable(path_str, ac_sid):
+    return grant_ac_access_if_user_writable(path_str, ac_sid, FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE)
 
 def revoke_ac_access(path_str, ac_sid):
     with _acl_lock(path_str):
@@ -566,30 +582,39 @@ def run_in_ac(ac_sid, cmdline, cwd, env_dict):
     if not kernel32.CreatePipe(ctypes.byref(out_r), ctypes.byref(out_w), ctypes.byref(sa), 0):
         raise ctypes.WinError(ctypes.get_last_error())
     kernel32.SetHandleInformation(out_r, 1, 0)  # non-inheritable read end
+    nul_in = kernel32.CreateFileW(
+        "NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, ctypes.byref(sa), OPEN_EXISTING, 0, None
+    )
+    if not nul_in or nul_in == INVALID_HANDLE_VALUE:
+        kernel32.CloseHandle(out_r)
+        kernel32.CloseHandle(out_w)
+        raise ctypes.WinError(ctypes.get_last_error())
     job = kernel32.CreateJobObjectW(None, None)
     info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
     info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     kernel32.SetInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(info), ctypes.sizeof(info))
     attr_size = ctypes.c_size_t(0)
-    kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_size))
+    kernel32.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(attr_size))
     attr_buf = ctypes.create_string_buffer(attr_size.value)
-    kernel32.InitializeProcThreadAttributeList(attr_buf, 1, 0, ctypes.byref(attr_size))
+    kernel32.InitializeProcThreadAttributeList(attr_buf, 2, 0, ctypes.byref(attr_size))
     sec_cap = SECURITY_CAPABILITIES()
     sec_cap.AppContainerSid = ac_sid
     sec_cap.Capabilities = None
     sec_cap.CapabilityCount = 0
     sec_cap.Reserved = 0
+    handle_arr = (wintypes.HANDLE * 2)(nul_in, out_w)
     kernel32.UpdateProcThreadAttribute(attr_buf, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, ctypes.byref(sec_cap), ctypes.sizeof(sec_cap), None, None)
+    kernel32.UpdateProcThreadAttribute(attr_buf, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, ctypes.cast(handle_arr, ctypes.c_void_p), ctypes.sizeof(handle_arr), None, None)
 
     si = STARTUPINFOEXW()
     si.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES
-    si.StartupInfo.hStdInput = None
+    si.StartupInfo.hStdInput = nul_in
     si.StartupInfo.hStdOutput = out_w
     si.StartupInfo.hStdError = out_w
     si.lpAttributeList = ctypes.cast(attr_buf, ctypes.c_void_p)
 
-    env_text = "\0".join(f"{k}={v}" for k, v in sorted(env_dict.items())) + "\0\0"
+    env_text = "\0".join(f"{k}={v}" for k, v in sorted(env_dict.items(), key=lambda kv: kv[0].upper())) + "\0\0"
     env_buf = ctypes.create_unicode_buffer(env_text)
     pi = PROCESS_INFORMATION()
     try:
@@ -598,6 +623,8 @@ def run_in_ac(ac_sid, cmdline, cwd, env_dict):
             EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
             env_buf, cwd, ctypes.byref(si), ctypes.byref(pi)
         )
+        kernel32.CloseHandle(nul_in)
+        nul_in = None
         kernel32.CloseHandle(out_w)
         out_w = None
         if not ok:
@@ -615,6 +642,8 @@ def run_in_ac(ac_sid, cmdline, cwd, env_dict):
         kernel32.CloseHandle(pi.hProcess)
         return code.value, b"".join(chunks).decode("utf-8", errors="replace").strip()
     finally:
+        if nul_in:
+            kernel32.CloseHandle(nul_in)
         if out_w:
             kernel32.CloseHandle(out_w)
         kernel32.CloseHandle(out_r)
@@ -638,34 +667,76 @@ try:
 
     work_dir = tmp_dir / "work"
     work_dir.mkdir()
+    if grant_ac_rw_if_user_writable(str(work_dir), ac_sid):
+        granted_paths.append(str(work_dir))
     if grant_ac_rx_if_user_writable(sys.base_prefix, ac_sid):
         granted_paths.append(sys.base_prefix)
     if os.path.normcase(sys.prefix) != os.path.normcase(sys.base_prefix):
         if grant_ac_rx_if_user_writable(sys.prefix, ac_sid):
             granted_paths.append(sys.prefix)
+    py_dir = os.path.dirname(sys.executable)
+    if py_dir and os.path.normcase(py_dir) not in (
+        os.path.normcase(sys.base_prefix),
+        os.path.normcase(sys.prefix),
+    ):
+        if grant_ac_rx_if_user_writable(py_dir, ac_sid):
+            granted_paths.append(py_dir)
 
+    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
     env = {
+        "KINAIYA_CANARY_PATH": str(canary),
         "LOCALAPPDATA": str(work_dir),
-        "SYSTEMROOT": os.environ.get("SystemRoot", r"C:\Windows"),
-        "PATH": os.path.dirname(sys.executable),
+        "PATH": f"{py_dir};{sys_root}\\System32;{sys_root}",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONNOUSERSITE": "1",
+        "SYSTEMROOT": sys_root,
         "TEMP": str(work_dir),
         "TMP": str(work_dir),
-        "PYTHONNOUSERSITE": "1",
+        "WINDIR": sys_root,
     }
 
     # 1. Positive no-op probe
-    rc, out = run_in_ac(ac_sid, f'"{sys.executable}" -c "print(\'KINAIYA_AC_OK\')"', str(work_dir), env)
+    cmd1 = subprocess.list2cmdline([sys.executable, "-c", "print('KINAIYA_AC_OK')"])
+    rc, out = run_in_ac(ac_sid, cmd1, str(work_dir), env)
     if rc != 0 or out != "KINAIYA_AC_OK":
         raise RuntimeError(f"Positive AppContainer probe failed (rc={rc}, out={out!r})")
 
-    # 2. Negative owner-only canary read probe
-    rc2, out2 = run_in_ac(ac_sid, f'"{sys.executable}" -c "open(r\'{canary}\', \'rb\').read(); print(\'ESCAPED\')"', str(work_dir), env)
-    if rc2 == 0 or "ESCAPED" in out2:
+    # 2. Negative owner-only canary read probe (explicit PermissionError check avoids
+    # Python 3.13+ <string> traceback source lines tripping sentinel checks)
+    canary_code = (
+        "import os, sys\n"
+        "try:\n"
+        "    open(os.environ['KINAIYA_CANARY_PATH'], 'rb').read()\n"
+        "    print('CANARY_' + 'ALLOWED')\n"
+        "    sys.exit(1)\n"
+        "except PermissionError:\n"
+        "    print('CANARY_' + 'DENIED')\n"
+        "    sys.exit(0)\n"
+    )
+    cmd2 = subprocess.list2cmdline([sys.executable, "-c", canary_code])
+    rc2, out2 = run_in_ac(ac_sid, cmd2, str(work_dir), env)
+    if rc2 != 0 or "CANARY_DENIED" not in out2 or "CANARY_ALLOWED" in out2:
         raise RuntimeError(f"Negative canary probe FAILED: AppContainer read owner-only file (rc={rc2}, out={out2!r})")
 
-    # 3. Negative socket probe
-    rc3, out3 = run_in_ac(ac_sid, f'"{sys.executable}" -c "import socket; socket.create_connection((\'127.0.0.1\', 80), 1); print(\'ESCAPED\')"', str(work_dir), env)
-    if rc3 == 0 or "ESCAPED" in out3:
+    # 3. Negative socket probe (explicit OSError check matching win32_sandbox.py)
+    socket_code = (
+        "import socket, sys\n"
+        "for target in (('1.1.1.1', 80), ('127.0.0.1', 80)):\n"
+        "    try:\n"
+        "        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "        s.settimeout(0.3)\n"
+        "        s.connect(target)\n"
+        "        s.close()\n"
+        "        print('SOCKET_' + 'ALLOWED', target)\n"
+        "        sys.exit(1)\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "print('SOCKET_' + 'DENIED')\n"
+        "sys.exit(0)\n"
+    )
+    cmd3 = subprocess.list2cmdline([sys.executable, "-c", socket_code])
+    rc3, out3 = run_in_ac(ac_sid, cmd3, str(work_dir), env)
+    if rc3 != 0 or "SOCKET_DENIED" not in out3 or "SOCKET_ALLOWED" in out3:
         raise RuntimeError(f"Negative socket probe FAILED: AppContainer opened network socket (rc={rc3}, out={out3!r})")
 
     print("STEP_A_PROBE_OK")

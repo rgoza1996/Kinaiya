@@ -380,13 +380,17 @@ async def test_owned_unix_transport_http_roundtrip_and_verifier_gate(tmp_path: P
                 deadline = time.monotonic() + 3.0
                 buf = bytearray()
                 while time.monotonic() < deadline:
-                    chunk = peer.recv_bytes(4096)
-                    if chunk:
-                        buf.extend(chunk)
-                        if b"\r\n\r\n" in buf:
-                            break
-                    else:
-                        time.sleep(0.01)
+                    try:
+                        chunk = peer.recv_bytes(
+                            4096, timeout=max(0.05, deadline - time.monotonic())
+                        )
+                    except TimeoutError:
+                        break
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if b"\r\n\r\n" in buf:
+                        break
                 received_requests.append(bytes(buf))
                 if respond:
                     body = b'{"status":"ok","transport":"win32_af_unix"}'
@@ -558,7 +562,9 @@ async def test_appcontainer_worker_staging_verify_sandbox_acl_and_pipe_cancelioe
     weights_bytes = b"WHISTLE-WEIGHTS-" + secrets.token_bytes(64)
     weights_path.write_bytes(weights_bytes)
 
-    src_dll = Path(sys.executable).parent / "python3.dll"
+    src_dll = Path(sys.base_prefix) / "python3.dll"
+    if not src_dll.is_file():
+        src_dll = Path(sys.executable).parent / "python3.dll"
     lib_path = assets_root / "needle_stub.dll"
     lib_bytes = src_dll.read_bytes()
     lib_path.write_bytes(lib_bytes)
