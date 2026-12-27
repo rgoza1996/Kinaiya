@@ -339,15 +339,19 @@ def test_build_args_fixed_and_isolated(tmp_path, monkeypatch):
         assert flag in argv, flag
     # fixed native argv present in shell command
     cmd = seen["command"]
-    assert cmd.startswith("exec ")
+    assert cmd.startswith("ulimit -H -S -f 0 && exec ")
     assert "/runtime/llama-server" in cmd and "--model" in cmd and "/model.gguf" in cmd
     assert "--gpu-layers" in cmd and "--device none" in cmd
     assert "--chat-template-kwargs" in cmd and "--log-disable" in cmd
-    # Exact links to retained sealed FDs, no broad binds or FD-consuming copies.
+    # Sealed executable via --ro-bind-data; model/vendor via sealed FD symlinks.
     for guest, fd in sealed.items():
         idx = argv.index(guest)
-        assert argv[idx - 2] == "--symlink" and argv[idx - 1] == f"/proc/self/fd/{fd}"
-    assert not {"--ro-bind-fd", "--bind-fd", "--file", "--bind-data", "--ro-bind-data"} & set(argv)
+        if guest == "/runtime/llama-server":
+            assert argv[idx - 4 : idx] == ["--perms", "0500", "--ro-bind-data", str(fd)]
+        else:
+            assert argv[idx - 2 : idx] == ["--symlink", f"/proc/self/fd/{fd}"]
+    assert not {"--ro-bind-fd", "--bind-fd", "--file", "--bind-data"} & set(argv)
+    assert argv.count("--ro-bind-data") == 1
     pairs = [(argv[i], argv[i + 1]) for i, a in enumerate(argv[:-1]) if a == "--ro-bind"]
     assert all(dst not in ("/runtime", "/vendor") for _, dst in pairs)
     assert "--dir" in argv
@@ -657,6 +661,13 @@ def test_build_refuses_unisolated_base(sealed_case, monkeypatch):
         gguf_worker.build_args(manifest, sealed, root)
 
 
+def test_build_args_rejects_nonzero_executable_offset(sealed_case):
+    manifest, sealed, root = sealed_case
+    os.lseek(sealed["/runtime/llama-server"], 1, os.SEEK_SET)
+    with pytest.raises(ValueError, match="offset"):
+        gguf_worker.build_args(manifest, sealed, root)
+
+
 @pytest.mark.parametrize(
     "bad",
     [
@@ -800,7 +811,10 @@ def test_main_seals_before_fsize_and_exec_and_releases_fds(tmp_path, monkeypatch
         assert executable == native_argv[0] and argv == native_argv
         assert env == {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
         assert json.loads((root / "phase.json").read_bytes())["phase"] == "exec_pending"
-        assert mocked_setup[-1] == (resource.RLIMIT_FSIZE, (0, 0))
+        assert mocked_setup[-1] == (
+            resource.RLIMIT_FSIZE,
+            (len(b"synthetic-gguf-llama-server\n"), len(b"synthetic-gguf-llama-server\n")),
+        )
         assert (resource.RLIMIT_AS, (16 * 1024**3, 16 * 1024**3)) in mocked_setup
         assert (resource.RLIMIT_CORE, (0, 0)) in mocked_setup
         assert ("affinity", [2, 4]) in mocked_setup

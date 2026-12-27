@@ -1,10 +1,11 @@
 """Offline native GGUF child boundary: sealed inputs, fixed bwrap exec.
 
 The parent touches only the small manifest and file metadata. This child
-seals every listed asset, builds a fixed bubblewrap invocation with
-per-file guest symlinks to inherited sealed FDs, records a bounded phase receipt outside
-the mounted IPC directory, then ``execve``s the sandbox. No subprocess,
-no fallback, no network, no credentials, no GPU grant.
+seals every listed asset, mounts ``/runtime/llama-server`` read-only via
+``--ro-bind-data`` and exposes model/vendor assets via exact guest symlinks
+to inherited sealed FDs, records a bounded phase receipt outside the mounted
+IPC directory, then ``execve``s the sandbox. No subprocess, no fallback,
+no network, no credentials, no GPU grant.
 """
 
 import argparse
@@ -131,7 +132,9 @@ def build_args(manifest, sealed, socket_dir, *, ctx_size=2048, max_new_tokens=12
     socket_dir, _ = _private_dir(socket_dir, "socket dir")
     ipc, _ = _private_dir(socket_dir / "ipc", "ipc dir")
     policy = ToolPolicy(workspace=ipc)
-    command = "exec " + shlex.join(_native_argv(manifest, ctx_size, max_new_tokens))
+    command = "ulimit -H -S -f 0 && exec " + shlex.join(
+        _native_argv(manifest, ctx_size, max_new_tokens)
+    )
     argv, isolated = build_bwrap_args(policy, command, False)
     if isolated is not True:
         raise ValueError("GGUF worker requires network isolation")
@@ -149,10 +152,18 @@ def build_args(manifest, sealed, socket_dir, *, ctx_size=2048, max_new_tokens=12
     if needs_vendor:
         extra += ["--dir", "/vendor"]
     for guest in sorted(guests):
-        # bwrap realpath()s --ro-bind-fd sources, which cannot resolve anonymous
-        # memfds. Unused inherited FDs survive into the payload; exact guest
-        # links preserve the original sealed inode without copying its bytes.
-        extra += ["--symlink", f"/proc/self/fd/{sealed[guest]}", str(guest)]
+        if guest == SERVER_GUEST:
+            # Ubuntu 26.04's bwrap AppArmor profile denies execve on disconnected
+            # memfds (#481). --ro-bind-data mounts the sealed executable as an
+            # unlinked 0500 read-only container tmpfs inode and consumes the FD.
+            if os.lseek(sealed[guest], 0, os.SEEK_CUR) != 0:
+                raise ValueError("GGUF executable descriptor offset changed")
+            extra += ["--perms", "0500", "--ro-bind-data", str(sealed[guest]), str(guest)]
+        else:
+            # bwrap realpath()s --ro-bind-fd sources, which cannot resolve anonymous
+            # memfds. Unused inherited FDs survive into the payload; exact guest
+            # links preserve the original sealed inode without copying its bytes.
+            extra += ["--symlink", f"/proc/self/fd/{sealed[guest]}", str(guest)]
     extra += [
         "--setenv",
         "LD_LIBRARY_PATH",
@@ -656,7 +667,10 @@ def _main(argv):
             # Never downgrade that uncertain attempt into no-native-start proof.
             pending = True
             record_phase(socket_dir, "exec_pending")
-            resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+            exe_bytes = next(
+                entry["bytes"] for entry in manifest["assets"] if entry["guest"] == SERVER_GUEST
+            )
+            resource.setrlimit(resource.RLIMIT_FSIZE, (exe_bytes, exe_bytes))
             os.execve(argv_exec[0], argv_exec, {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
             raise RuntimeError("GGUF exec unexpectedly returned")
     except BaseException:
