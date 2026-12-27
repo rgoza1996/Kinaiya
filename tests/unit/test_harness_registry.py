@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 
 import pytest
 
@@ -169,7 +170,12 @@ def test_version_files_reject_symlinks(reg_plain, tmp_path):
     stored.unlink()
     target = tmp_path / "evil-target.py"
     target.write_text("def select_context(p):\n    return []\n", encoding="utf-8")
-    stored.symlink_to(target)
+    try:
+        stored.symlink_to(target)
+    except OSError as exc:
+        if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
+            raise
+        pytest.skip("Windows file symlink requires Developer Mode")
     with pytest.raises(E.IntegrityError):
         reg_plain.run(vid, CASES["cases"][0]["payload"])
 

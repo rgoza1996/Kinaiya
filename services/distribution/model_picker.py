@@ -14,6 +14,7 @@ import json
 import os
 import re
 import stat
+import sys
 import textwrap
 import urllib.error
 import urllib.parse
@@ -23,6 +24,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from core.platform.fs import is_reparse_point, open_nofollow
+from core.platform.security import ensure_owner_dir, verify_owner_only
 from services.distribution.installation import (
     SUPPORTED_ROLE_ADAPTERS,
     InstallError,
@@ -275,14 +278,15 @@ def _unquote_dotenv_value(raw_value: str) -> str:
 def _read_env_map_safe(env_path: Path) -> dict[str, str]:
     if not env_path.exists():
         return {}
-    if env_path.is_symlink() or env_path.resolve() != Path(os.path.abspath(env_path)):
+    if is_reparse_point(env_path) or env_path.resolve() != Path(os.path.abspath(env_path)):
         raise InstallError("Provider .env path cannot be a symlink")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(env_path, flags)
+    fd = open_nofollow(env_path, os.O_RDONLY, share_for_replace=True)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
             raise InstallError("Provider .env file must be a bounded regular file")
+        if sys.platform == "win32":
+            verify_owner_only(fd, is_dir=False, label=str(env_path))
         with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as stream:
             content = stream.read()
     finally:
@@ -410,8 +414,10 @@ def load_stored_profiles(
             )
 
     if config_path is not None and config_path.exists():
-        if config_path.is_symlink():
+        if is_reparse_point(config_path):
             raise InstallError("Configuration path cannot be a symlink")
+        if sys.platform == "win32":
+            verify_owner_only(config_path, is_dir=False, label=str(config_path))
         cfg = json.loads(config_path.read_text(encoding="utf-8"))
         providers_cfg = cfg.get("providers", {})
         if isinstance(providers_cfg, dict):
@@ -1143,9 +1149,9 @@ def save_role_model_selection(
         if hasattr(config_or_layout, "config")
         else Path(config_or_layout)
     )
-    if config_path.is_symlink():
+    if is_reparse_point(config_path):
         raise InstallError("Configuration path cannot be a symlink")
-    config_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ensure_owner_dir(config_path.parent)
 
     if config_path.exists():
         data = json.loads(config_path.read_text(encoding="utf-8"))
@@ -1199,7 +1205,7 @@ def load_role_model_selection(
         if hasattr(config_or_layout, "config")
         else Path(config_or_layout)
     )
-    if not config_path.exists() or config_path.is_symlink():
+    if not config_path.exists() or is_reparse_point(config_path):
         raise InstallError(f"Missing or unsafe configuration file: {config_path}")
     data = json.loads(config_path.read_text(encoding="utf-8"))
     role_entry = data.get("providers", {}).get(role)

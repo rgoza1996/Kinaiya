@@ -3,6 +3,7 @@
 import array
 import ctypes
 import os
+import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -20,6 +21,10 @@ class Function:
         return self.call(*args)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX resource.RLIMIT_FSIZE / memfd_create / /proc/self/fd only",
+)
 def test_explicit_fd_load_and_exact_c_api_use_only_verified_sealed_bytes(monkeypatch):
     import resource
 
@@ -81,6 +86,10 @@ def test_explicit_fd_load_and_exact_c_api_use_only_verified_sealed_bytes(monkeyp
     assert seen == ["files_disabled", "explicit_cdll", "load", "batch"]
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX resource.RLIMIT_FSIZE / memfd_create only",
+)
 def test_file_limit_failure_closes_both_inputs_and_refuses_native_load(monkeypatch):
     import resource
 

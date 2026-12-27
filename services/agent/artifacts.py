@@ -19,6 +19,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from core.platform.storage import harden_sqlite_siblings, open_protected_sqlite
+
 SCHEMA_VERSION = "1.0"
 DB_SCHEMA_VERSION = "1"
 
@@ -620,9 +622,13 @@ class ArtifactStore:
         self.media_assets = media_assets
         self._lock = threading.RLock()
         self._path = Path(path)
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(
-            str(self._path), check_same_thread=False, isolation_level=None, timeout=30.0
+        self._conn = open_protected_sqlite(
+            self._path,
+            None,
+            allow_existing_umask_upgrade=True,
+            check_same_thread=False,
+            isolation_level=None,
+            timeout=30.0,
         )
         self._conn.row_factory = sqlite3.Row
         self._closed = False
@@ -681,6 +687,7 @@ class ArtifactStore:
                 self._conn.execute("INSERT INTO metadata(key,value) VALUES('schema_version','1')")
             elif row[0] != DB_SCHEMA_VERSION:
                 raise ArtifactInvalid(f"unsupported database schema_version {row[0]!r}")
+            harden_sqlite_siblings(self._path)
 
     def _ensure_open(self) -> None:
         if self._closed:

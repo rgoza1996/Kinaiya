@@ -15,6 +15,7 @@ from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any
 
+from core.platform.fs import is_reparse_point, open_nofollow
 from services.common.auth import (
     _check_fd_security,
     _fsync_directory,
@@ -89,11 +90,10 @@ def is_loopback_host(host: str | None) -> bool:
 
 
 def _read_private_json(path: Path, *, label: str) -> dict[str, Any]:
-    if os.path.islink(path) or os.path.islink(path.parent):
+    if is_reparse_point(path) or is_reparse_point(path.parent):
         raise PermissionError(f"{label} cannot be a symlink")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(path, flags)
+        fd = open_nofollow(path, os.O_RDONLY, share_for_replace=True)
     except OSError as exc:
         if exc.errno == getattr(errno, "ELOOP", 40):
             raise PermissionError(f"{label} cannot be a symlink") from None

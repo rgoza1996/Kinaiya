@@ -4,10 +4,16 @@ import ctypes.util
 import os
 import platform
 import subprocess
+import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Linux install.sh / Ubuntu host preflight tests; see test_windows_lifecycle.py for Windows",
+)
 
 
 @pytest.fixture(params=["bootstrap", "managed"])

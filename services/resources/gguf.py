@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import stat
+import sys
 import tempfile
 import weakref
 from contextlib import asynccontextmanager
@@ -23,6 +24,8 @@ from packages.providers.text import (
 from packages.providers.whistle_assets import outside_workspace
 from packages.resources.processes import WorkerSpec, _proc_stat_full, _scan_group
 from services.resources.gguf_peer import NativeLease
+
+IS_WINDOWS = sys.platform == "win32"
 
 _MAX_COUNT_BYTES = 4096
 _MAX_SAFE_COUNT = 2**53 - 1
@@ -99,6 +102,19 @@ def configured_binding(settings, manifest, resources_url):
 
 
 def _directory_identity(path):
+    if IS_WINDOWS:
+        from core.platform.fs import file_identity, is_reparse_point, open_dir_nofollow
+        from core.platform.security import verify_owner_only
+
+        if is_reparse_point(path):
+            raise ValueError("Native IPC directory is not private/canonical")
+        verify_owner_only(path, is_dir=True, label=str(path))
+        fd = open_dir_nofollow(path)
+        try:
+            vol, fid = file_identity(fd)
+            return int(vol), int.from_bytes(fid[:8], "little")
+        finally:
+            os.close(fd)
     row = path.lstat()
     if (
         not stat.S_ISDIR(row.st_mode)
@@ -176,6 +192,40 @@ class GGUFEndpoint:
 
         self.check_directories()
         path = self.directory / "phase.json"
+        if IS_WINDOWS:
+            from core.platform.fs import file_identity, open_nofollow
+            from core.platform.security import verify_owner_only
+
+            fd = open_nofollow(path, os.O_RDONLY, 0o600)
+            try:
+                verify_owner_only(fd, is_dir=False, label=str(path))
+                row = os.fstat(fd)
+                if not stat.S_ISREG(row.st_mode) or not 0 < row.st_size <= 1024:
+                    raise ValueError("Native startup phase is unavailable")
+                raw = os.read(fd, 1025)
+                value = json.loads(raw, object_pairs_hook=_pairs)
+                if (
+                    len(raw) != row.st_size
+                    or type(value) is not dict
+                    or set(value) != {"version", "pid", "phase"}
+                    or type(value["version"]) is not int
+                    or value["version"] != 1
+                    or type(value["pid"]) is not int
+                    or value["pid"] != pid
+                    or type(value["phase"]) is not str
+                    or value["phase"] not in {"preparing", "exec_pending", "pre_exec_failed"}
+                ):
+                    raise ValueError("Native startup phase differs")
+                ident = file_identity(fd)
+                chk = open_nofollow(path, os.O_RDONLY, 0o600)
+                try:
+                    if file_identity(chk) != ident:
+                        raise ValueError("Native startup phase changed")
+                finally:
+                    os.close(chk)
+                return value["phase"], (int(ident[0]), int.from_bytes(ident[1][:8], "little"))
+            finally:
+                os.close(fd)
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         try:
             row = os.fstat(fd)
@@ -240,30 +290,59 @@ class GGUFEndpoint:
             return False
         try:
             self.check_directories()
-            row = _proc_stat_full(process.pid)
-            if row is None or row[2] != row[3] or row[2] != process.pid:
-                return False
-            lease = self.leases.get(process.pid)
-            if lease is None:
-                if self.leases:
+            if IS_WINDOWS:
+                from packages.resources._win32_job import query_job_pids, verify_process_handle
+
+                h_proc = getattr(process, "_h_process", None)
+                h_job = getattr(process, "_h_job", None)
+                info = verify_process_handle(h_proc, expected_pid=process.pid) if h_proc else None
+                if info is None:
                     return False
-                lease = NativeLease(
-                    process.pid, row[4], self.executable_pin, self.ipc / "model.sock"
-                )
-                self.leases[process.pid] = lease
-            if lease.start_time != row[4]:
-                return False
-            # Observe startup descendants even before the listener is ready.
-            # Failure retains partial handles rather than inventing extinction.
-            group, scanned = _scan_group(process.pid)
-            if not scanned or len(group) > 16:
-                return False
-            for pid in group:
-                try:
-                    lease.observe(pid)
-                    lease.observe_native(pid)
-                except (OSError, ValueError):
-                    continue
+                start_time = info[1]
+                lease = self.leases.get(process.pid)
+                if lease is None:
+                    if self.leases:
+                        return False
+                    lease = NativeLease(
+                        process.pid, start_time, self.executable_pin, self.ipc / "model.sock"
+                    )
+                    self.leases[process.pid] = lease
+                if lease.start_time != start_time:
+                    return False
+                group = query_job_pids(h_job) if h_job else [process.pid]
+                if len(group) > 16:
+                    return False
+                for pid in group:
+                    try:
+                        lease.observe(pid)
+                        lease.observe_native(pid)
+                    except (OSError, ValueError):
+                        continue
+            else:
+                row = _proc_stat_full(process.pid)
+                if row is None or row[2] != row[3] or row[2] != process.pid:
+                    return False
+                lease = self.leases.get(process.pid)
+                if lease is None:
+                    if self.leases:
+                        return False
+                    lease = NativeLease(
+                        process.pid, row[4], self.executable_pin, self.ipc / "model.sock"
+                    )
+                    self.leases[process.pid] = lease
+                if lease.start_time != row[4]:
+                    return False
+                # Observe startup descendants even before the listener is ready.
+                # Failure retains partial handles rather than inventing extinction.
+                group, scanned = _scan_group(process.pid)
+                if not scanned or len(group) > 16:
+                    return False
+                for pid in group:
+                    try:
+                        lease.observe(pid)
+                        lease.observe_native(pid)
+                    except (OSError, ValueError):
+                        continue
             async with self.connection(lease) as client:
                 async with client.stream("GET", "/health") as response:
                     response.stream = _OwnedHTTPStream(response.stream)
@@ -429,10 +508,18 @@ class GGUFEndpoint:
             if lease.native_pid is None or lease.init_pid is None:
                 if phase != "pre_exec_failed" or not lease.handles:
                     return False
-                from packages.resources.processes import _pidfd_pid
+                if IS_WINDOWS:
+                    from packages.resources._win32_job import wait_process_handle
 
-                if not all(_pidfd_pid(fd) == -1 for fd in lease.handles.values()):
-                    return False
+                    if not all(
+                        wait_process_handle(h, 0) is not None for h in lease.handles.values()
+                    ):
+                        return False
+                else:
+                    from packages.resources.processes import _pidfd_pid
+
+                    if not all(_pidfd_pid(fd) == -1 for fd in lease.handles.values()):
+                        return False
             elif not await lease.extinct():
                 return False
             lease.forget()
@@ -448,6 +535,18 @@ class GGUFEndpoint:
     def _prune_phase(self, expected):
         self.check_directories()
         path = self.directory / "phase.json"
+        if IS_WINDOWS:
+            from core.platform.fs import file_identity, open_nofollow
+
+            fd = open_nofollow(path, os.O_RDONLY, 0o600)
+            try:
+                ident = file_identity(fd)
+                if (int(ident[0]), int.from_bytes(ident[1][:8], "little")) != expected:
+                    raise ValueError("Native startup phase changed before pruning")
+            finally:
+                os.close(fd)
+            path.unlink()
+            return
         row = path.lstat()
         if (row.st_dev, row.st_ino) != expected:
             raise ValueError("Native startup phase changed before pruning")
@@ -470,7 +569,13 @@ def gguf_worker(settings, root, workspace):
     directory = Path(tempfile.mkdtemp(prefix="kinaiya-gguf-"))
     try:
         outside_workspace(directory, workspace)
-        (directory / "ipc").mkdir(mode=0o700)
+        if IS_WINDOWS:
+            from core.platform.security import ensure_owner_dir
+
+            ensure_owner_dir(directory)
+            ensure_owner_dir(directory / "ipc")
+        else:
+            (directory / "ipc").mkdir(mode=0o700)
         endpoint = GGUFEndpoint(
             directory,
             manifest,

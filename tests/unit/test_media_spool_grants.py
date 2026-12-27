@@ -7,7 +7,6 @@ permission, decoder readiness, inner-worker proof or a native cleanup receipt.
 
 import asyncio
 import errno
-import fcntl
 import hashlib
 import json
 import os
@@ -16,6 +15,14 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+
+if sys.platform == "win32":
+    pytest.skip(
+        "Linux fcntl/socketpair spool grant tests; see test_windows_phase2_media.py for Windows",
+        allow_module_level=True,
+    )
+
+import fcntl
 
 from packages.contracts import media
 from packages.resources.media_processes import (

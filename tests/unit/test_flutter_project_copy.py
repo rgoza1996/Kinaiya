@@ -1,6 +1,7 @@
 """Real Git/filesystem oracles for SDK fixture input ownership (#637)."""
 
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -77,7 +78,12 @@ def test_copy_refuses_declared_symlink_to_private_input(declared_project, tmp_pa
     root, source = declared_project
     private = tmp_path / "private-marker"
     private.write_text("PUBLIC-SYNTHETIC-UNDECLARED-INPUT")
-    (source / "test/escape.dart").symlink_to(private)
+    try:
+        (source / "test/escape.dart").symlink_to(private)
+    except OSError as exc:
+        if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
+            raise
+        pytest.skip("Windows file symlink requires Developer Mode")
     subprocess.run(
         ["git", "add", "apps/kinaiya_flutter/test/escape.dart"],
         cwd=root,

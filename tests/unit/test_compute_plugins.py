@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -153,7 +154,12 @@ def test_registry_ancestor_symlink_rejected_before_directory_creation(tmp_path):
     target = tmp_path / "target"
     target.mkdir()
     link = tmp_path / "link"
-    link.symlink_to(target, target_is_directory=True)
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
     with pytest.raises(PE.PluginError, match="symlink"):
         PluginRegistry(link / "new-registry", {})
     assert not (target / "new-registry").exists()

@@ -2,12 +2,22 @@ import asyncio
 import os
 import socket
 import struct
+import sys
 from contextlib import asynccontextmanager
 
 import httpx
 import pytest
 
-from packages.providers.owned_unix_http import OwnedUnixTransport, UnixCleanupError, _SocketStream
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX asyncio.start_unix_server / SO_PEERCRED tests; see test_windows_phase2_*.py for Windows",
+)
+
+from packages.providers.owned_unix_http import (  # noqa: E402
+    OwnedUnixTransport,
+    UnixCleanupError,
+    _SocketStream,
+)
 
 
 @asynccontextmanager

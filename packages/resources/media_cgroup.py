@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
-import fcntl
 import os
 import re
 import secrets
@@ -20,6 +19,10 @@ import time
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
+
+IS_WINDOWS = sys.platform == "win32"
+if not IS_WINDOWS:
+    import fcntl
 
 __all__ = [
     "MediaCgroupError",
@@ -301,15 +304,30 @@ class _Acquisition:
         self.leaf_name = self.instance_id = None
         self.directory = _FD()
         self.attributes = {}
+        self.job_handle = None
+        self.win32_dev = 0
+        self.win32_ino = 0
+        self.win32_leaf_path = None
         self.scope = None
         self.failed = False
         self.retired = False
+
+
+def _win32_dev_ino(fd_or_path) -> tuple[int, int]:
+    from core.platform.fs import file_identity
+
+    vol, fid = file_identity(fd_or_path)
+    ino = int.from_bytes(fid[:8], "little") ^ int.from_bytes(fid[8:16], "little")
+    return int(vol) & _U64, ino & _U64
 
 
 class MediaCgroupPool:
     def __init__(self, delegated_root: Path, *, capacity: int = 2):
         if type(self) is not MediaCgroupPool or id(self) in _POOLS or id(self) in _CLOSED_POOLS:
             _error("conflict")
+        if IS_WINDOWS:
+            self._init_win32(delegated_root, capacity=capacity)
+            return
         if sys.platform != "linux" or os.uname().machine != "x86_64":
             _error("unavailable")
         if type(capacity) is not int or capacity not in (1, 2):
@@ -323,6 +341,7 @@ class MediaCgroupPool:
         self._lock = threading.RLock()
         self._capacity = capacity
         self._closed = self._unknown = False
+        self._win32_pool_job = None
         self._chain = []
         self._observation = _FD()
         self._observation.closed = True
@@ -375,6 +394,66 @@ class MediaCgroupPool:
                 raise error from None
             _error("bad_input" if isinstance(error, (OSError, ValueError)) else "unknown")
 
+    def _init_win32(self, delegated_root: Path, *, capacity: int) -> None:
+        from core.platform.fs import has_reparse_point_ancestor, is_reparse_point, open_dir_nofollow
+        from packages.resources._win32_job import boot_id_and_uptime_ns, create_job_object
+
+        if type(capacity) is not int or capacity not in (1, 2):
+            _error("bad_input")
+        if not isinstance(delegated_root, Path) or not delegated_root.is_absolute():
+            _error("bad_input")
+        parts = delegated_root.parts
+        if "\x00" in str(delegated_root) or any(part == ".." for part in parts):
+            _error("bad_input")
+        if (
+            not delegated_root.is_dir()
+            or is_reparse_point(delegated_root)
+            or has_reparse_point_ancestor(delegated_root)
+        ):
+            _error("bad_input")
+        self._creator_pid = os.getpid()
+        self._lock = threading.RLock()
+        self._capacity = capacity
+        self._closed = self._unknown = False
+        self._chain = []
+        self._observation = _FD()
+        self._observation.closed = True
+        self._scopes, self._retired_scope, self._acquisitions = {}, {}, {}
+        self._orphans = set()
+        self._win32_root_path = Path(os.path.abspath(delegated_root))
+        self._win32_root_fd = None
+        self._win32_pool_job = None
+        self._win32_pool_job_supervisor: int | None = None
+        _POOLS[id(self)] = self
+        try:
+            self._win32_root_fd = open_dir_nofollow(self._win32_root_path)
+            self._win32_root_id = _win32_dev_ino(self._win32_root_fd)
+            self._boot, _ = boot_id_and_uptime_ns()
+            self._win32_pool_job = create_job_object(kill_on_close=True)
+            self._orphans = {
+                name for name in os.listdir(self._win32_root_path) if _LEAF.fullmatch(name)
+            }
+            self._verify_root()
+        except BaseException as error:
+            if self._win32_root_fd is not None:
+                try:
+                    os.close(self._win32_root_fd)
+                except OSError:
+                    pass
+                self._win32_root_fd = None
+            if self._win32_pool_job is not None:
+                from packages.resources._win32_job import close_handle, terminate_job
+
+                terminate_job(self._win32_pool_job, 1)
+                close_handle(self._win32_pool_job)
+                self._win32_pool_job = None
+            _POOLS.pop(id(self), None)
+            if not isinstance(error, Exception):
+                raise
+            if isinstance(error, MediaCgroupError):
+                raise error from None
+            _error("bad_input" if isinstance(error, (OSError, ValueError)) else "unknown")
+
     def _identity(self):
         if (
             type(self) is not MediaCgroupPool
@@ -389,6 +468,27 @@ class MediaCgroupPool:
             _error("expired")
         if self._unknown:
             _error()
+        if IS_WINDOWS:
+            from core.platform.fs import is_reparse_point, open_dir_nofollow
+
+            try:
+                if (
+                    not self._win32_root_path.is_dir()
+                    or is_reparse_point(self._win32_root_path)
+                    or self._win32_root_fd is None
+                    or _win32_dev_ino(self._win32_root_fd) != self._win32_root_id
+                ):
+                    _error()
+                check_fd = open_dir_nofollow(self._win32_root_path)
+                try:
+                    if _win32_dev_ino(check_fd) != self._win32_root_id:
+                        _error()
+                finally:
+                    os.close(check_fd)
+            except Exception:
+                self._unknown = True
+                _error()
+            return
         try:
             parent = None
             for name, owner in self._chain:
@@ -464,6 +564,31 @@ class MediaCgroupPool:
                     _error()
                 op.leaf_name = "kinaiya-media-" + op.instance_id
                 self._verify_root()
+                if IS_WINDOWS:
+                    from core.platform.fs import open_dir_nofollow
+                    from core.platform.security import ensure_owner_dir
+                    from packages.resources._win32_job import create_job_object
+
+                    leaf_path = self._win32_root_path / op.leaf_name
+                    ensure_owner_dir(leaf_path)
+                    op.win32_leaf_path = leaf_path
+                    lfd = open_dir_nofollow(leaf_path)
+                    try:
+                        op.win32_dev, op.win32_ino = _win32_dev_ino(lfd)
+                    finally:
+                        os.close(lfd)
+                    op.job_handle = create_job_object(kill_on_close=True)
+                    scope = object.__new__(MediaCgroupScope)
+                    scope._pool, scope._operation = self, op
+                    scope._creator_pid, scope._lock = os.getpid(), self._lock
+                    scope._fenced = scope._unknown = scope._closed = False
+                    scope._frozen = False
+                    scope._last_usage = scope._last_boottime = None
+                    scope._empty = scope._retirement = None
+                    op.scope = scope
+                    self._scopes[op.leaf_name] = scope
+                    scope._verify_self()
+                    return scope
                 os.mkdir(op.leaf_name, mode=0o700, dir_fd=self._root.fd)
                 op.directory.open(op.leaf_name, os.O_RDONLY | os.O_DIRECTORY, parent=self._root.fd)
                 info = op.directory.verify()
@@ -483,6 +608,7 @@ class MediaCgroupPool:
                 scope._pool, scope._operation = self, op
                 scope._creator_pid, scope._lock = os.getpid(), self._lock
                 scope._fenced = scope._unknown = scope._closed = False
+                scope._frozen = False
                 scope._last_usage = scope._last_boottime = None
                 scope._empty = scope._retirement = None
                 op.scope = scope
@@ -524,6 +650,23 @@ class MediaCgroupPool:
                 self._verify_root()
             except MediaCgroupError:
                 return False
+            if IS_WINDOWS:
+                from packages.resources._win32_job import close_handle
+
+                if self._win32_root_fd is not None:
+                    try:
+                        os.close(self._win32_root_fd)
+                    except OSError:
+                        self._unknown = True
+                        return False
+                    self._win32_root_fd = None
+                if self._win32_pool_job is not None:
+                    close_handle(self._win32_pool_job)
+                    self._win32_pool_job = None
+                self._closed = True
+                _CLOSED_POOLS[id(self)] = self
+                del _POOLS[id(self)]
+                return True
             positive = self._observation.close()
             for _, owner in reversed(self._chain):
                 positive = owner.close() and positive
@@ -584,6 +727,30 @@ class MediaCgroupScope:
             _error("expired")
         if self._unknown or self._operation.failed:
             _error()
+        if IS_WINDOWS:
+            from core.platform.fs import is_reparse_point, open_dir_nofollow
+
+            try:
+                self._pool._verify_root()
+                op = self._operation
+                if (
+                    not op.job_handle
+                    or op.win32_leaf_path is None
+                    or not op.win32_leaf_path.is_dir()
+                    or is_reparse_point(op.win32_leaf_path)
+                ):
+                    _error()
+                lfd = open_dir_nofollow(op.win32_leaf_path)
+                try:
+                    if _win32_dev_ino(lfd) != (op.win32_dev, op.win32_ino):
+                        _error()
+                finally:
+                    os.close(lfd)
+                self._launch(op.launch)
+            except Exception:
+                self._unknown = True
+                _error()
+            return
         try:
             self._pool._verify_root()
             op = self._operation
@@ -628,7 +795,30 @@ class MediaCgroupScope:
             self._check_bindable_for(launch)
             if getattr(launch, "_cgroup_scope", None) is not self:
                 _error("conflict")
+            if IS_WINDOWS:
+                return self._operation.job_handle
             return self._operation.attributes["cgroup.procs"].fd
+
+    def _assign_win32_process(self, launch, process_handle: int) -> None:
+        self._identity()
+        with self._lock:
+            self._check_bindable_for(launch)
+            if getattr(launch, "_cgroup_scope", None) is not self:
+                _error("conflict")
+            from packages.resources._win32_job import assign_process_to_job
+
+            sup = (
+                launch._pool._manager._supervisor_job.handle
+                if getattr(launch._pool._manager, "_supervisor_job", None) is not None
+                else None
+            )
+            if self._pool._win32_pool_job and (
+                self._pool._win32_pool_job_supervisor is None
+                or self._pool._win32_pool_job_supervisor == sup
+            ):
+                assign_process_to_job(self._pool._win32_pool_job, process_handle)
+                self._pool._win32_pool_job_supervisor = sup
+            assign_process_to_job(self._operation.job_handle, process_handle)
 
     def _owns_pid(self, pid):
         self._identity()
@@ -636,6 +826,29 @@ class MediaCgroupScope:
             _error("bad_input")
         with self._lock:
             self._check_bindable_for(self._operation.launch)
+            if IS_WINDOWS:
+                from packages.resources._win32_job import (
+                    close_handle,
+                    is_process_in_job,
+                    open_process_handle,
+                    query_job_pids,
+                )
+
+                try:
+                    if pid not in query_job_pids(self._operation.job_handle):
+                        return False
+                    ph = open_process_handle(pid)
+                    if not ph:
+                        return False
+                    try:
+                        result = is_process_in_job(ph, self._operation.job_handle)
+                    finally:
+                        close_handle(ph)
+                    self._verify_self()
+                    return result
+                except Exception:
+                    self._unknown = True
+                    _error()
             try:
                 raw = _read_path(self._pool, f"/proc/{pid}/cgroup", 4096)
                 result = _cgroup_rel(raw) == self._pool._relative + "/" + self._operation.leaf_name
@@ -649,6 +862,34 @@ class MediaCgroupScope:
         self._identity()
         with self._lock:
             self._verify_self()
+            if IS_WINDOWS:
+                from packages.resources._win32_job import (
+                    boot_id_and_uptime_ns,
+                    query_job_accounting,
+                )
+
+                try:
+                    usage_usec, active = query_job_accounting(self._operation.job_handle)
+                    _, now = boot_id_and_uptime_ns()
+                    if self._last_usage is not None and usage_usec < self._last_usage:
+                        _error()
+                    if self._last_boottime is not None and now < self._last_boottime:
+                        _error()
+                    self._verify_self()
+                    self._last_usage, self._last_boottime = usage_usec, now
+                    return MediaCgroupSnapshot(
+                        self._operation.instance_id,
+                        self._pool._boot,
+                        self._operation.win32_dev,
+                        self._operation.win32_ino,
+                        usage_usec,
+                        now,
+                        active > 0,
+                        bool(self._frozen),
+                    )
+                except Exception:
+                    self._unknown = True
+                    _error()
             try:
                 attrs = self._operation.attributes
                 cpu = _parse(os.pread(attrs["cpu.stat"].fd, _LIMIT + 1, 0), {"usage_usec"})
@@ -692,6 +933,17 @@ class MediaCgroupScope:
     def request_freeze(self):
         self._identity()
         with self._lock:
+            if IS_WINDOWS:
+                self._verify_self()
+                from packages.resources._win32_job import suspend_job_processes
+
+                try:
+                    suspend_job_processes(self._operation.job_handle)
+                    self._frozen = True
+                except Exception:
+                    self._unknown = True
+                    _error()
+                return
             self._write("cgroup.freeze", b"1")
 
     def request_thaw(self):
@@ -699,6 +951,17 @@ class MediaCgroupScope:
         with self._lock:
             if self._fenced:
                 _error("expired")
+            if IS_WINDOWS:
+                self._verify_self()
+                from packages.resources._win32_job import resume_job_processes
+
+                try:
+                    resume_job_processes(self._operation.job_handle)
+                    self._frozen = False
+                except Exception:
+                    self._unknown = True
+                    _error()
+                return
             self._write("cgroup.freeze", b"0")
 
     def fence(self):
@@ -711,6 +974,14 @@ class MediaCgroupScope:
         with self._lock:
             self._fenced = True
             self._empty = None
+            if IS_WINDOWS:
+                self._verify_self()
+                from packages.resources._win32_job import terminate_job
+
+                if not terminate_job(self._operation.job_handle, 1):
+                    self._unknown = True
+                    _error()
+                return
             self._write("cgroup.kill", b"1")
 
     @staticmethod
@@ -828,6 +1099,32 @@ class MediaCgroupScope:
                 _error("expired")
             op = self._operation
             self._verify_self()
+            if IS_WINDOWS:
+                from packages.resources._win32_job import close_handle
+
+                try:
+                    op.win32_leaf_path.rmdir()
+                except BaseException as error:
+                    self._unknown = True
+                    if not isinstance(error, Exception):
+                        raise
+                    _error()
+                if op.job_handle is not None:
+                    close_handle(op.job_handle)
+                    op.job_handle = None
+                receipt = MediaCgroupRetirement(
+                    final.instance_id,
+                    final.boot_id,
+                    final.device,
+                    final.inode,
+                    final.usage_usec,
+                    final.observed_boottime_ns,
+                )
+                self._retirement = receipt
+                self._closed = op.retired = True
+                del self._pool._scopes[op.leaf_name]
+                self._pool._retired_scope[op.leaf_name] = self
+                return receipt
             try:
                 os.rmdir(op.leaf_name, dir_fd=self._pool._root.fd)
             except BaseException as error:

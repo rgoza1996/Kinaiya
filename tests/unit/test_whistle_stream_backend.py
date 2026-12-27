@@ -5,10 +5,17 @@ import ctypes
 import json
 import os
 import struct
+import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
+
+if sys.platform == "win32":
+    pytest.skip(
+        "POSIX resource.RLIMIT_FSIZE / memfd_create fake-CDLL seam tests",
+        allow_module_level=True,
+    )
 
 from packages.providers import whistle_backend as backend
 

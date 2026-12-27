@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from core.platform.fs import is_reparse_point
 from services.common.topology import SubsystemTopology
 from services.distribution.credentials import (
     LocalCredentialsStore,
@@ -179,7 +180,7 @@ def load_existing_setup_defaults(layout: Layout) -> dict[str, Any]:
         "decisions_allow_cloud": "no",
         "decisions_credential_env": "",
     }
-    if not layout.config.exists() or layout.config.is_symlink():
+    if not layout.config.exists() or is_reparse_point(layout.config):
         return defaults
     try:
         config = read_json(layout.config)
@@ -933,7 +934,7 @@ class WizardNavigator:
             if substep == "api_key":
                 existing_present = (
                     LocalCredentialsStore(env_path).has_api_key(chosen_prof.profile_id)
-                    if env_path.exists() and not env_path.is_symlink()
+                    if env_path.exists() and not is_reparse_point(env_path)
                     else False
                 )
                 key_action = prompt_masked_api_key(
@@ -956,7 +957,7 @@ class WizardNavigator:
                 elif key_action.action == "keep":
                     active_api_key = (
                         LocalCredentialsStore(env_path).get_api_key(chosen_prof.profile_id) or ""
-                        if env_path.exists() and not env_path.is_symlink()
+                        if env_path.exists() and not is_reparse_point(env_path)
                         else ""
                     )
                 elif key_action.action == "env_ref" and credential_env:
@@ -1164,7 +1165,7 @@ class WizardNavigator:
                     env_path = default_providers_env_path(chosen_tmp)
                     existing_present = (
                         LocalCredentialsStore(env_path).has_api_key(self.profile_id)
-                        if env_path.exists() and not env_path.is_symlink()
+                        if env_path.exists() and not is_reparse_point(env_path)
                         else False
                     )
                     _, ep_val = parse_endpoint_input(

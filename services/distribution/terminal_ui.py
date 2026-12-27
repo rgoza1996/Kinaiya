@@ -15,10 +15,13 @@ import json
 import os
 import re
 import shutil
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
+
+from core.platform.console import enable_vt100
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -182,6 +185,14 @@ def detect_color_mode(
         return ColorMode.NONE
     if not _stream_is_tty(stream):
         return ColorMode.NONE
+    if sys.platform == "win32" and hasattr(stream, "fileno"):
+        try:
+            stream.fileno()
+        except Exception:
+            pass
+        else:
+            if not enable_vt100(stream):
+                return ColorMode.NONE
     colorterm = active_env.get("COLORTERM", "").strip().lower()
     if colorterm in {"truecolor", "24bit"}:
         return ColorMode.TRUECOLOR

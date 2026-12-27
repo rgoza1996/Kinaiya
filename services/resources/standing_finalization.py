@@ -667,6 +667,14 @@ class StandingFinalization:
             else:
                 broker.protocol.current(lease, identity)
                 continue
+            if os.name == "nt":
+                from core.platform.fs import is_reparse_point
+
+                if str(path).startswith("\\\\.\\pipe\\"):
+                    continue
+                if is_reparse_point(path, allow_af_unix=True):
+                    raise StandingUnavailable
+                continue
             info = path.lstat()
             if (
                 not stat.S_ISSOCK(info.st_mode)

@@ -68,6 +68,8 @@ def build_secret_args(secret_env: dict[str, str]) -> bytes:
 
 def create_args_memfd(secret_env: dict[str, str]) -> int:
     """Create a sealed-ish memfd holding secret args. Caller must close it."""
+    if not hasattr(os, "memfd_create"):
+        raise OSError("memfd_create is unavailable on this platform")
     payload = build_secret_args(secret_env)
     fd = os.memfd_create("mcp-bwrap-args")
     written = 0

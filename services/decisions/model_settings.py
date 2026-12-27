@@ -1,7 +1,6 @@
 """Protected independent classifier choice and actual operation ownership."""
 
 import asyncio
-import fcntl
 import hashlib
 import json
 import os
@@ -11,6 +10,7 @@ import sqlite3
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
+from core.platform.storage import acquire_sqlite_owner_lock, release_sqlite_owner_lock
 from packages.contracts.decisions_models import (
     MAX_DECISIONS_MODEL_REVISION,
     DecisionsModelChange,
@@ -158,11 +158,7 @@ class DecisionsModelSettings:
             self.db, created = _storage(path, workspace, report_created=True)
         try:
             if path is not None:
-                fd = self._owner_fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
-                info, actual = os.fstat(fd), path.stat(follow_symlinks=False)
-                if (info.st_dev, info.st_ino) != (actual.st_dev, actual.st_ino):
-                    raise DecisionsModelUnavailable
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._owner_fd = acquire_sqlite_owner_lock(path)
             self.db.execute("PRAGMA busy_timeout=500")
             self.db.execute("PRAGMA synchronous=FULL")
             self.db.execute("BEGIN IMMEDIATE")
@@ -188,7 +184,7 @@ class DecisionsModelSettings:
         except BaseException:
             self.db.close()
             if self._owner_fd is not None:
-                os.close(self._owner_fd)
+                release_sqlite_owner_lock(self._owner_fd)
                 self._owner_fd = None
             raise
 
@@ -600,7 +596,7 @@ class DecisionsModelSettings:
             self.db.close()
             self._db_closed = True
             if self._owner_fd is not None:
-                os.close(self._owner_fd)
+                release_sqlite_owner_lock(self._owner_fd)
                 self._owner_fd = None
 
     async def _close_host(self):

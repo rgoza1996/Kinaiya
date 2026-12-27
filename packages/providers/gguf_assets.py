@@ -10,9 +10,14 @@ import math
 import os
 import re
 import stat
+import sys
 from pathlib import Path
 
+from core.platform.fs import is_reparse_point, open_nofollow
+from core.platform.security import is_upgradeable_owner_fd
 from packages.providers.whistle_assets import outside_workspace
+
+IS_WINDOWS = sys.platform == "win32"
 
 MAX_MANIFEST_BYTES = 64 * 1024
 MAX_ASSETS = 64
@@ -114,12 +119,16 @@ def load_manifest(path, expected_sha256, workspace):
     if not isinstance(expected_sha256, str) or SHA_RE.fullmatch(expected_sha256) is None:
         raise ValueError("Invalid GGUF manifest digest")
     candidate = outside_workspace(Path(_text(str(path), MAX_MANIFEST_BYTES)), workspace)
-    fd = os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    if IS_WINDOWS:
+        fd = open_nofollow(candidate, os.O_RDONLY, share_for_replace=True)
+    else:
+        fd = os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or not 1 <= info.st_size <= MAX_MANIFEST_BYTES:
             raise ValueError("Invalid GGUF manifest type/size")
-        outside_workspace(os.readlink(f"/proc/self/fd/{fd}"), workspace)
+        if not IS_WINDOWS:
+            outside_workspace(os.readlink(f"/proc/self/fd/{fd}"), workspace)
         raw = bytearray()
         while chunk := os.read(fd, min(65536, MAX_MANIFEST_BYTES + 1 - len(raw))):
             raw.extend(chunk)
@@ -139,6 +148,21 @@ def load_manifest(path, expected_sha256, workspace):
         raise ValueError("Invalid GGUF manifest JSON") from exc
     for entry in manifest["assets"]:
         asset = outside_workspace(entry["path"], workspace)
+        if IS_WINDOWS:
+            if is_reparse_point(asset):
+                raise ValueError("Invalid GGUF asset metadata")
+            afd = open_nofollow(asset, os.O_RDONLY, share_for_replace=True)
+            try:
+                info = os.fstat(afd)
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_size != entry["bytes"]
+                    or not is_upgradeable_owner_fd(afd, is_dir=False)
+                ):
+                    raise ValueError("Invalid GGUF asset metadata")
+            finally:
+                os.close(afd)
+            continue
         info = asset.lstat()
         if (
             not stat.S_ISREG(info.st_mode)

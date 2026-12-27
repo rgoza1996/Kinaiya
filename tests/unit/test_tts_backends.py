@@ -474,17 +474,32 @@ def test_asset_verification_refuses_symlinks(tmp_path, monkeypatch, kind):
     root, _ = asset_tree(tmp_path, monkeypatch)
     if kind == "root":
         link = tmp_path / "linked-models"
-        link.symlink_to(root, target_is_directory=True)
+        if sys.platform == "win32":
+            import _winapi
+
+            _winapi.CreateJunction(str(root), str(link))
+        else:
+            link.symlink_to(root, target_is_directory=True)
         root = link
     elif kind == "directory":
         actual = tmp_path / "actual-onnx"
         (root / "onnx").rename(actual)
-        (root / "onnx").symlink_to(actual, target_is_directory=True)
+        if sys.platform == "win32":
+            import _winapi
+
+            _winapi.CreateJunction(str(actual), str(root / "onnx"))
+        else:
+            (root / "onnx").symlink_to(actual, target_is_directory=True)
     else:
         target = root / "onnx/tts.json"
         actual = tmp_path / "actual.json"
         target.rename(actual)
-        target.symlink_to(actual)
+        try:
+            target.symlink_to(actual)
+        except OSError as exc:
+            if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
+                raise
+            pytest.skip("Windows file symlink requires Developer Mode")
     with pytest.raises((OSError, tts.TTSBackendError)):
         tts._verify_assets(root, "F1")
 

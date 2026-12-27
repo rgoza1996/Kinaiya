@@ -3,9 +3,12 @@
 import json
 import os
 import sqlite3
+import sys
 
 import pytest
 
+from core.platform.fs import UnsafePathError
+from core.platform.security import SecurityBoundaryError, ensure_owner_dir, harden_owner_only
 from packages.contracts.capture_modes import CaptureModeChange, CaptureModeSelection
 from services.converse.capture_settings import (
     CaptureModeConflict,
@@ -193,6 +196,7 @@ def test_corrupt_authority_does_not_reset_or_sanitize_its_original(native, damag
 def test_existing_empty_database_is_not_a_new_configuration(tmp_path):
     path = tmp_path / "empty.sqlite"
     path.touch(mode=0o600)
+    harden_owner_only(path)
     with pytest.raises(CaptureModeUnavailable):
         CaptureModeSettings(lambda: "rolling_windows", path=path, workspace=tmp_path / "workspace")
     assert path.read_bytes() == b""
@@ -204,29 +208,49 @@ def test_unsafe_storage_refuses_without_creating_capture_state(tmp_path, kind):
     workspace.mkdir()
     target = tmp_path / "target.sqlite"
     target.touch(mode=0o600)
+    harden_owner_only(target)
     path = tmp_path / "capture.sqlite"
     if kind == "workspace":
         path = workspace / "capture.sqlite"
     elif kind == "symlink":
-        path.symlink_to(target)
+        try:
+            path.symlink_to(target)
+        except OSError as exc:
+            if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
+                raise
+            import _winapi
+
+            target_dir = tmp_path / "real_dir"
+            ensure_owner_dir(target_dir)
+            target = target_dir / "target.sqlite"
+            target.touch()
+            harden_owner_only(target)
+            junc = tmp_path / "junc_dir"
+            _winapi.CreateJunction(str(target_dir), str(junc))
+            path = junc / "target.sqlite"
     elif kind == "hardlink":
         os.link(target, path)
     else:
         path.touch()
         path.chmod(0o644)  # Creation mode alone is masked by the runner's umask.
-    with pytest.raises(ValueError):
+    with pytest.raises((ValueError, UnsafePathError, SecurityBoundaryError)):
         CaptureModeSettings(lambda: "rolling_windows", path=path, workspace=workspace)
     assert target.read_bytes() == b""
     if kind == "workspace":
         assert not path.exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows forbids renaming an open SQLite database handle",
+)
 def test_replaced_path_is_not_adopted_by_existing_authority(native):
     open_owner, _ = native
     owner = open_owner()
     original = change(owner.snapshot())
     owner.path.rename(owner.path.with_suffix(".original"))
     owner.path.touch(mode=0o600)
+    harden_owner_only(owner.path)
     with pytest.raises(CaptureModeUnavailable):
         owner.change(original)
     assert owner.path.read_bytes() == b""

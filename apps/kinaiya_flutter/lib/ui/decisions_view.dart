@@ -289,177 +289,186 @@ class _DecisionsViewState extends State<DecisionsView> {
   );
   @override
   Widget build(BuildContext context) => Material(
-    child: Padding(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Wrap(
-            spacing: 12,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              Text(
-                'Decisions',
-                style: Theme.of(context).textTheme.headlineSmall,
-              ),
-              const Text('Trace what Kinaiya considered and decided'),
-              IconButton(
-                tooltip: 'Refresh decisions',
-                onPressed: _client == null || _loading
-                    ? null
-                    : () {
-                        _through = null;
-                        _before = null;
-                        _previous.clear();
-                        unawaited(_load());
-                      },
-                icon: const Icon(Icons.refresh),
-              ),
-            ],
-          ),
-          if (_client == null)
-            const Expanded(
-              child: Center(
-                child: Text('Connect to inspect recorded decisions.'),
-              ),
-            )
-          else
-            Expanded(
-              child: LayoutBuilder(
-                builder: (context, box) {
-                  final wide =
-                      box.maxWidth /
-                          MediaQuery.textScalerOf(
-                            context,
-                          ).scale(1).clamp(1, 2) >=
-                      1050;
-                  final filters = Wrap(
-                    spacing: 12,
-                    runSpacing: 8,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      _field(
-                        'Search decisions or source text',
-                        _search,
-                        max: 200,
-                      ),
-                      _field('Session ID', _session),
-                      _dropdown(
-                        value: _source,
-                        hint: const Text('Source'),
-                        items: const [
-                          DropdownMenuItem(
-                            value: 'all',
-                            child: Text('All sources'),
-                          ),
-                          DropdownMenuItem(
-                            value: 'conversation',
-                            child: Text('Converse'),
-                          ),
-                          DropdownMenuItem(
-                            value: 'agent',
-                            child: Text('Agent'),
-                          ),
-                        ],
-                        onChanged: (v) => setState(() => _source = v!),
-                      ),
-                      _dropdown(
-                        value: _outcome,
-                        items:
-                            [
-                                  '',
-                                  'ignore',
-                                  'queue',
-                                  'steer',
-                                  'interrupt',
-                                  'refused',
-                                  'error',
-                                  'no_inference',
-                                  'unavailable',
-                                  'succeeded',
-                                  'failed',
-                                ]
-                                .map(
-                                  (v) => DropdownMenuItem(
-                                    value: v,
-                                    child: Text(v.isEmpty ? 'All outcomes' : v),
-                                  ),
-                                )
-                                .toList(),
-                        onChanged: (v) => setState(() => _outcome = v!),
-                      ),
-                      _dropdown(
-                        value: _dateMode,
-                        items: const [
-                          DropdownMenuItem(
-                            value: 'any',
-                            child: Text('Any source date'),
-                          ),
-                          DropdownMenuItem(
-                            value: 'single',
-                            child: Text('Single source date'),
-                          ),
-                          DropdownMenuItem(
-                            value: 'range',
-                            child: Text('Source date range'),
-                          ),
-                        ],
-                        onChanged: (v) => setState(() => _dateMode = v!),
-                      ),
-                      if (_dateMode != 'any')
-                        TextButton(
-                          onPressed: () => _pick(false),
-                          child: Text(
-                            _from == null ? 'From date' : _date(_from!),
-                          ),
-                        ),
-                      if (_dateMode == 'range')
-                        TextButton(
-                          onPressed: () => _pick(true),
-                          child: Text(_to == null ? 'To date' : _date(_to!)),
-                        ),
-                      _field('IANA timezone', _timezone),
-                      FilledButton(
-                        onPressed: _loading ? null : _apply,
-                        child: const Text('Apply filters'),
-                      ),
-                    ],
-                  );
-                  final timeline = _timeline();
-                  final detail = _detailPanel();
-                  return Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      ConstrainedBox(
-                        constraints: BoxConstraints(
-                          maxHeight: box.maxHeight * .45,
-                        ),
-                        child: SingleChildScrollView(child: filters),
-                      ),
-                      if (_page?.rangeStart != null)
-                        Text(
-                          'Source date: [${_page!.rangeStart}, ${_page!.rangeEnd}) · ${_page!.timezone}',
-                          style: Theme.of(context).textTheme.bodySmall,
-                        ),
-                      const SizedBox(height: 8),
-                      Expanded(
-                        child: wide
-                            ? Row(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  Expanded(flex: 3, child: timeline),
-                                  const VerticalDivider(),
-                                  Expanded(flex: 2, child: detail),
-                                ],
-                              )
-                            : (_selected == null ? timeline : detail),
-                      ),
-                    ],
-                  );
-                },
-              ),
+    child: SafeArea(
+      top: false,
+      left: false,
+      right: false,
+      bottom: true,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              spacing: 12,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  'Decisions',
+                  style: Theme.of(context).textTheme.headlineSmall,
+                ),
+                const Text('Trace what Kinaiya considered and decided'),
+                IconButton(
+                  tooltip: 'Refresh decisions',
+                  onPressed: _client == null || _loading
+                      ? null
+                      : () {
+                          _through = null;
+                          _before = null;
+                          _previous.clear();
+                          unawaited(_load());
+                        },
+                  icon: const Icon(Icons.refresh),
+                ),
+              ],
             ),
-        ],
+            if (_client == null)
+              const Expanded(
+                child: Center(
+                  child: Text('Connect to inspect recorded decisions.'),
+                ),
+              )
+            else
+              Expanded(
+                child: LayoutBuilder(
+                  builder: (context, box) {
+                    final wide =
+                        box.maxWidth /
+                            MediaQuery.textScalerOf(
+                              context,
+                            ).scale(1).clamp(1, 2) >=
+                        1050;
+                    final filters = Wrap(
+                      spacing: 12,
+                      runSpacing: 8,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        _field(
+                          'Search decisions or source text',
+                          _search,
+                          max: 200,
+                        ),
+                        _field('Session ID', _session),
+                        _dropdown(
+                          value: _source,
+                          hint: const Text('Source'),
+                          items: const [
+                            DropdownMenuItem(
+                              value: 'all',
+                              child: Text('All sources'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'conversation',
+                              child: Text('Converse'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'agent',
+                              child: Text('Agent'),
+                            ),
+                          ],
+                          onChanged: (v) => setState(() => _source = v!),
+                        ),
+                        _dropdown(
+                          value: _outcome,
+                          items:
+                              [
+                                    '',
+                                    'ignore',
+                                    'queue',
+                                    'steer',
+                                    'interrupt',
+                                    'refused',
+                                    'error',
+                                    'no_inference',
+                                    'unavailable',
+                                    'succeeded',
+                                    'failed',
+                                  ]
+                                  .map(
+                                    (v) => DropdownMenuItem(
+                                      value: v,
+                                      child: Text(
+                                        v.isEmpty ? 'All outcomes' : v,
+                                      ),
+                                    ),
+                                  )
+                                  .toList(),
+                          onChanged: (v) => setState(() => _outcome = v!),
+                        ),
+                        _dropdown(
+                          value: _dateMode,
+                          items: const [
+                            DropdownMenuItem(
+                              value: 'any',
+                              child: Text('Any source date'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'single',
+                              child: Text('Single source date'),
+                            ),
+                            DropdownMenuItem(
+                              value: 'range',
+                              child: Text('Source date range'),
+                            ),
+                          ],
+                          onChanged: (v) => setState(() => _dateMode = v!),
+                        ),
+                        if (_dateMode != 'any')
+                          TextButton(
+                            onPressed: () => _pick(false),
+                            child: Text(
+                              _from == null ? 'From date' : _date(_from!),
+                            ),
+                          ),
+                        if (_dateMode == 'range')
+                          TextButton(
+                            onPressed: () => _pick(true),
+                            child: Text(_to == null ? 'To date' : _date(_to!)),
+                          ),
+                        _field('IANA timezone', _timezone),
+                        FilledButton(
+                          onPressed: _loading ? null : _apply,
+                          child: const Text('Apply filters'),
+                        ),
+                      ],
+                    );
+                    final timeline = _timeline();
+                    final detail = _detailPanel();
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        ConstrainedBox(
+                          constraints: BoxConstraints(
+                            maxHeight: box.maxHeight * .45,
+                          ),
+                          child: SingleChildScrollView(child: filters),
+                        ),
+                        if (_page?.rangeStart != null)
+                          Text(
+                            'Source date: [${_page!.rangeStart}, ${_page!.rangeEnd}) · ${_page!.timezone}',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        const SizedBox(height: 8),
+                        Expanded(
+                          child: wide
+                              ? Row(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    Expanded(flex: 3, child: timeline),
+                                    const VerticalDivider(),
+                                    Expanded(flex: 2, child: detail),
+                                  ],
+                                )
+                              : (_selected == null ? timeline : detail),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              ),
+          ],
+        ),
       ),
     ),
   );

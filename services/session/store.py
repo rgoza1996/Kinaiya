@@ -8,6 +8,7 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
+from core.platform.storage import harden_sqlite_siblings, open_protected_sqlite
 from packages.contracts.agent_export import AgentExportAdmission, AgentExportRequest
 from packages.contracts.agent_submit import (
     MAX_AGENT_SUBMIT_RESPONSE_BYTES,
@@ -117,11 +118,20 @@ class Store:
         self._media_owner = None
         self._media_operations = None
         self.journal_wake = JournalWake()
-        self.db = sqlite3.connect(self.path, check_same_thread=False, factory=WakeConnection)
+        db_target = None if str(path) == ":memory:" else path
+        self.db = open_protected_sqlite(
+            db_target,
+            None,
+            allow_existing_umask_upgrade=True,
+            check_same_thread=False,
+            factory=WakeConnection,
+        )
         self.db.wake_owner = self.journal_wake
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA journal_mode=WAL")
+        if db_target is not None:
+            harden_sqlite_siblings(db_target)
         schema = """
             CREATE TABLE IF NOT EXISTS schema_meta(version INTEGER NOT NULL);
             INSERT INTO schema_meta(version) SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM schema_meta);
@@ -229,11 +239,15 @@ class Store:
                     "Unsupported database version; preserve the database before migration"
                 )
             self.db.commit()
+            if db_target is not None:
+                harden_sqlite_siblings(db_target)
         except BaseException:
             try:
                 self.db.rollback()
             finally:
                 self.db.close()
+            if str(self.path) != ":memory:":
+                harden_sqlite_siblings(self.path)
             raise
         self._agent_control_default_bootstrap = new_store
         self._agent_submit_ready = False
@@ -2006,6 +2020,8 @@ class Store:
             if not self.media_close_confirmed():
                 raise JournalError("Original native media cleanup is unconfirmed")
             self.db.close()
+            if str(self.path) != ":memory:":
+                harden_sqlite_siblings(self.path)
 
     def transcript_scan(self, request):
         from services.session.transcript_scan import transcript_scan

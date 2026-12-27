@@ -4,7 +4,13 @@ set -euo pipefail
 test "$(id -u)" -eq 0
 case "${1:-}:$(uname -m)" in
   oracle:aarch64) ci_root=/srv/kinaiya-ci ;;
-  dell:x86_64) mountpoint -q /srv/storage; ci_root=/srv/storage/kinaiya-ci ;;
+  dell:x86_64)
+    if mountpoint -q /srv/storage; then
+      ci_root=/srv/storage/kinaiya-ci
+    else
+      ci_root=/srv/kinaiya-ci
+    fi
+    ;;
   *) echo 'Expected oracle/ARM64 or dell/x64' >&2; exit 1 ;;
 esac
 test "$(readlink -m "$ci_root")" = "$ci_root"

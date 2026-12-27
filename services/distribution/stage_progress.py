@@ -14,6 +14,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from core.platform.fs import has_reparse_point_ancestor, is_reparse_point, open_nofollow
+from core.platform.security import ensure_owner_dir, harden_owner_only
+
 STAGES: tuple[tuple[str, str], ...] = (
     ("preflight", "Checking host & sandbox prerequisites"),
     ("dependencies", "Verifying system dependencies"),
@@ -85,20 +88,29 @@ def redact_install_log(text: str) -> str:
 
 def ensure_private_log(log_path: Path) -> Path:
     """Create or open a private 0600 diagnostic log file, refusing symlink aliases."""
-    if log_path.is_symlink():
+    if is_reparse_point(log_path):
         raise RuntimeError("Diagnostic log path cannot be a symlink alias")
     parent = log_path.parent
-    if parent.is_symlink() or (
-        parent.exists() and parent.resolve() != Path(os.path.abspath(parent))
+    if (
+        is_reparse_point(parent)
+        or has_reparse_point_ancestor(parent)
+        or (parent.exists() and parent.resolve() != Path(os.path.abspath(parent)))
     ):
         raise RuntimeError("Diagnostic log directory cannot use symlink aliases")
-    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ensure_owner_dir(parent)
     if parent.resolve() != Path(os.path.abspath(parent)):
         raise RuntimeError("Diagnostic log directory cannot use symlink aliases")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(log_path, flags, 0o600)
+    created = False
     try:
-        os.fchmod(fd, 0o600)
+        fd = open_nofollow(log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        created = True
+    except FileExistsError:
+        fd = open_nofollow(log_path, os.O_WRONLY | os.O_APPEND, 0o600)
+    try:
+        if created:
+            harden_owner_only(fd, is_dir=False)
+        else:
+            harden_owner_only(fd, is_dir=False)
     finally:
         os.close(fd)
     return log_path
@@ -110,10 +122,9 @@ def append_private_log(log_path: Path, message: str) -> Path:
     safe_text = redact_install_log(message)
     if not safe_text.endswith("\n"):
         safe_text += "\n"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(log_path, flags, 0o600)
+    fd = open_nofollow(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
-        os.fchmod(fd, 0o600)
+        harden_owner_only(fd, is_dir=False)
         with os.fdopen(fd, "a", encoding="utf-8") as handle:
             handle.write(safe_text)
             handle.flush()

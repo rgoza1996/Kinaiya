@@ -1,17 +1,20 @@
 """Protected TTS choice and exact per-operation ownership, independent of STT."""
 
 import asyncio
-import fcntl
 import hashlib
 import os
 import re
 import secrets
 import sqlite3
-import stat
-import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from core.platform.locking import LockUnavailable
+from core.platform.storage import (
+    acquire_sqlite_owner_lock,
+    locked_storage_dir,
+    release_sqlite_owner_lock,
+)
 from packages.contracts.models import ProviderInfo
 from packages.contracts.tts_models import (
     MAX_TTS_REVISION,
@@ -51,26 +54,13 @@ def _opening_store(path, workspace):
     path = Path(os.path.abspath(path))
     if path != path.resolve() or path.is_relative_to(Path(workspace).resolve()):
         raise ValueError("TTS storage must be outside the workspace without aliases")
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        deadline = time.monotonic() + 5
-        while True:
-            try:
-                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("TTS startup ownership is busy") from None
-                time.sleep(0.01)
-        actual, pinned = path.parent.stat(), os.fstat(directory)
-        if (actual.st_dev, actual.st_ino) != (pinned.st_dev, pinned.st_ino):
-            raise ValueError("TTS storage directory identity changed")
-        # Keep atomic file publication serialized through initialization; a
-        # second starter must not win the lifetime lock on a creator's empty DB.
-        yield _storage(path, workspace, report_created=True)
-    finally:
-        os.close(directory)
+        with locked_storage_dir(path, workspace=workspace, timeout_s=5.0):
+            # Keep atomic file publication serialized through initialization; a
+            # second starter must not win the lifetime lock on a creator's empty DB.
+            yield _storage(path, workspace, report_created=True)
+    except LockUnavailable:
+        raise RuntimeError("TTS startup ownership is busy") from None
 
 
 class TTSModelConflict(ValueError):
@@ -270,24 +260,13 @@ class TTSModelSettings:
                 # descriptor rather than admitting a replacement writer.
                 self.db.close()
             if self._owner_fd is not None:
-                os.close(self._owner_fd)
+                release_sqlite_owner_lock(self._owner_fd)
                 self._owner_fd = None
             raise
 
     def _initialize_connection(self, path, created):
         if path is not None:
-            fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
-            self._owner_fd = fd
-            info, actual = os.fstat(fd), path.stat(follow_symlinks=False)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.geteuid()
-                or info.st_nlink != 1
-                or info.st_mode & 0o077
-                or (info.st_dev, info.st_ino) != (actual.st_dev, actual.st_ino)
-            ):
-                raise ValueError("TTS storage identity changed")
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._owner_fd = acquire_sqlite_owner_lock(path)
         self.db.execute("PRAGMA busy_timeout=500")
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("BEGIN IMMEDIATE")
@@ -1505,7 +1484,7 @@ class TTSModelSettings:
                 self.db.close()
                 self._db_closed = True
             if self._owner_fd is not None:
-                os.close(self._owner_fd)
+                release_sqlite_owner_lock(self._owner_fd)
                 self._owner_fd = None
 
     async def close(self):

@@ -18,6 +18,13 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from core.platform.fs import is_reparse_point, open_nofollow  # noqa: E402
+from core.platform.process import (  # noqa: E402
+    SupervisorJob,
+    popen_creation_flags,
+    send_ctrl_break_or_sigint,
+)
+from core.platform.security import ensure_owner_dir, harden_owner_only  # noqa: E402
 from packages.contracts.models import TaskRequest, new_id  # noqa: E402
 from services.common.auth import Auth, load_or_create_tokens  # noqa: E402
 from services.common.topology import SubsystemTopology  # noqa: E402
@@ -31,7 +38,16 @@ ADAPTIVE_LIVE_ENABLED = False
 
 def supervise(commands, *, popen=subprocess.Popen, sleep=time.sleep):
     """Failed/unloaded components do not stop their healthy peers."""
-    children = {name: [popen(command), command, 0] for name, command in commands.items()}
+
+    def _spawn(command, job: SupervisorJob):
+        if popen is subprocess.Popen and sys.platform == "win32":
+            proc = popen(command, creationflags=popen_creation_flags(new_group=True))
+            job.assign(proc)
+            return proc
+        return popen(command)
+
+    job = SupervisorJob()
+    children = {name: [_spawn(command, job), command, 0] for name, command in commands.items()}
     try:
         while children:
             for name, (child, command, attempts) in list(children.items()):
@@ -40,7 +56,7 @@ def supervise(commands, *, popen=subprocess.Popen, sleep=time.sleep):
                     continue
                 if code != 0 and attempts < 3:
                     sleep(0.1 * (attempts + 1))
-                    children[name] = [popen(command), command, attempts + 1]
+                    children[name] = [_spawn(command, job), command, attempts + 1]
                     print(
                         json.dumps(
                             {"service": name, "event": "restarted", "attempt": attempts + 1}
@@ -59,12 +75,20 @@ def supervise(commands, *, popen=subprocess.Popen, sleep=time.sleep):
     finally:
         for child, _, _ in children.values():
             if child.poll() is None:
-                child.send_signal(signal.SIGINT)
+                try:
+                    if isinstance(child, subprocess.Popen):
+                        send_ctrl_break_or_sigint(child)
+                    elif hasattr(child, "send_signal"):
+                        child.send_signal(signal.SIGINT)
+                except OSError:
+                    pass
         for child, _, _ in children.values():
             try:
                 child.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 child.kill()
+        job.terminate(1)
+        job.close()
 
 
 def load_config(path):
@@ -219,7 +243,7 @@ def _resolve_api_key_env(config, key_ref: str | None, *, data_dir: str | Path | 
 
             for filename in ("providers.env", "custom_providers.env"):
                 env_path = cand_dir / filename
-                if env_path.is_file() and not env_path.is_symlink():
+                if env_path.is_file() and not is_reparse_point(env_path):
                     stored = LocalCredentialsStore(env_path).load_env_map().get(key_ref, "")
                     if stored:
                         return stored
@@ -495,6 +519,7 @@ def initialize(args):
             )
             + "\n"
         )
+        harden_owner_only(config_path)
     print(
         json.dumps(
             {
@@ -1500,11 +1525,11 @@ def owner_login(args):
     """Export only the owner credential to a new private file, never stdout."""
     tokens = load_or_create_tokens(args.data_dir)
     destination = args.output or args.data_dir / "owner-login.txt"
-    if os.path.islink(destination) or os.path.islink(destination.parent):
+    if is_reparse_point(destination) or is_reparse_point(destination.parent):
         raise PermissionError("Owner login export path cannot be a symlink")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(destination, flags, 0o600)
+    ensure_owner_dir(destination.parent, inherit_children=(sys.platform == "win32"))
+    descriptor = open_nofollow(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    harden_owner_only(descriptor)
     with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
         stream.write(tokens["owner"])
         stream.flush()

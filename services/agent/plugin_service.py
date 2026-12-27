@@ -9,15 +9,12 @@ import copy
 import hashlib
 import json
 import math
-import os
 import re
-import sqlite3
-import stat
-import tempfile
 import threading
 from collections.abc import Mapping
 from pathlib import Path
 
+from core.platform.storage import atomic_write_private_bytes, open_protected_sqlite
 from core.plugins import PluginError, PluginRegistry
 from core.plugins.storage import read_bytes
 
@@ -63,16 +60,7 @@ def _metadata_json_shape(value):
 
 
 def _atomic(path, value):
-    fd, name = tempfile.mkstemp(prefix=".scope-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w") as out:
-            out.write(_json(value))
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(name, path)
-    finally:
-        if os.path.exists(name):
-            os.unlink(name)
+    atomic_write_private_bytes(path, _json(value).encode("utf-8"), mode=0o600)
 
 
 async def _reap(worker):
@@ -107,14 +95,9 @@ class PluginService:
         self._execution = asyncio.Semaphore(1)
         path = self.root / "owner-controls.sqlite"
         try:
-            fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-            try:
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o077:
-                    raise PluginError("Unsafe plugin control database")
-            finally:
-                os.close(fd)
-            self.controls = sqlite3.connect(path)
+            self.controls = open_protected_sqlite(
+                path, self.workspace, allow_existing_umask_upgrade=True
+            )
             self.controls.execute("PRAGMA synchronous=FULL")
             self.controls.execute(
                 "CREATE TABLE IF NOT EXISTS controls "

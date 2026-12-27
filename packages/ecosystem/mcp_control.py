@@ -66,18 +66,22 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import copy
-import fcntl
 import hashlib
 import json
 import os
 import re
 import sqlite3
 import stat
+import sys
 from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
+from core.platform.fs import has_reparse_point_ancestor, is_reparse_point, open_nofollow
+from core.platform.locking import lock_fd
+from core.platform.security import ensure_owner_dir, harden_owner_only, verify_owner_only
+from core.platform.storage import open_protected_sqlite
 from core.policy import ToolPolicy
 from packages.ecosystem.mcp_host import MCPConfig, MCPError, MCPHost
 
@@ -288,7 +292,7 @@ def _intent_digest(
 
 
 def _reject_symlink_ancestors(path: Path) -> None:
-    """Fail when the lexical path or any ancestor is a symlink.
+    """Fail when the lexical path or any ancestor is a symlink/reparse point.
 
     Runs on the unresolved path before any file is created, so a
     symlinked protected root cannot smuggle the store elsewhere. Missing
@@ -297,10 +301,12 @@ def _reject_symlink_ancestors(path: Path) -> None:
     candidates = [path, *path.parents]
     for candidate in candidates:
         try:
-            if candidate.is_symlink():
+            if is_reparse_point(candidate):
                 raise _fail("protected root must not traverse a symlink")
         except OSError:
             raise _fail("protected root is not accessible") from None
+    if has_reparse_point_ancestor(path):
+        raise _fail("protected root must not traverse a symlink")
 
 
 class MCPController:
@@ -339,15 +345,9 @@ class MCPController:
             raise _fail("protected root must be disjoint from the workspace")
 
         try:
-            resolved_root.mkdir(parents=True, mode=0o700, exist_ok=True)
+            ensure_owner_dir(resolved_root)
         except OSError:
             raise _fail("protected root is not writable") from None
-        try:
-            os.chmod(resolved_root, 0o700)
-        except OSError:
-            raise _fail("protected root is not writable") from None
-        if resolved_root.stat().st_uid != os.geteuid():
-            raise _fail("protected root has an unexpected owner")
 
         lock_fd = self._take_lifetime_lock(resolved_root)
         try:
@@ -423,24 +423,34 @@ class MCPController:
 
     @staticmethod
     def _take_lifetime_lock(resolved_root: Path) -> int:
-        """Open (no-follow) and flock the single-writer lockfile for life."""
+        """Open (no-follow) and lock the single-writer lockfile for life."""
         path = resolved_root / _LOCK_NAME
-        flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+        created = False
         try:
-            fd = os.open(path, flags, 0o600)
+            try:
+                fd = open_nofollow(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                created = True
+            except FileExistsError:
+                fd = open_nofollow(path, os.O_RDWR, 0o600)
         except OSError:
             raise _fail("management lockfile is not usable") from None
         try:
+            if created:
+                harden_owner_only(fd, is_dir=False)
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                 raise _fail("management lockfile is not usable")
-            if st.st_nlink != 1:
-                raise _fail("management lockfile is not usable")
-            if st.st_uid != os.geteuid():
-                raise _fail("management lockfile has an unexpected owner")
-            os.fchmod(fd, 0o600)
+            if sys.platform != "win32":
+                if st.st_uid != os.geteuid():
+                    raise _fail("management lockfile has an unexpected owner")
+                os.fchmod(fd, 0o600)
+            else:
+                try:
+                    verify_owner_only(fd, is_dir=False, label=str(path))
+                except OSError:
+                    raise _fail("management lockfile has an unexpected owner") from None
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_fd(fd, exclusive=True, nonblocking=True)
             except OSError:
                 raise _fail("management plane is already held by a writer") from None
         except Exception as exc:
@@ -457,23 +467,14 @@ class MCPController:
     def _open_database(resolved_root: Path) -> sqlite3.Connection:
         path = resolved_root / _DB_NAME
         try:
-            fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-        except OSError:
+            db = open_protected_sqlite(
+                path,
+                None,
+                allow_existing_umask_upgrade=True,
+                check_same_thread=True,
+            )
+        except (OSError, ValueError, sqlite3.Error):
             raise _fail("management store is not usable") from None
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-                raise _fail("management store is not usable")
-            if st.st_uid != os.geteuid():
-                raise _fail("management store has an unexpected owner")
-            os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
-        old_umask = os.umask(0o077)
-        try:
-            db = sqlite3.connect(str(path), check_same_thread=True)
-        finally:
-            os.umask(old_umask)
         try:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("PRAGMA busy_timeout=5000")

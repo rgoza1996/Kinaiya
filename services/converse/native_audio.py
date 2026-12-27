@@ -12,12 +12,10 @@ and the original reply across uncertain native publication.
 import asyncio
 import base64
 import binascii
-import fcntl
 import hashlib
 import json
 import os
 import sqlite3
-import stat
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,6 +23,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from core.platform.storage import acquire_sqlite_owner_lock, release_sqlite_owner_lock
 from packages.contracts.models import ContentScope, SpeechWindow
 from packages.providers.realtime_audio import NativeAudioInput, NativeAudioReply
 from packages.providers.speech import SpeechProviderError
@@ -207,18 +206,7 @@ class NativeAudioOwner:
                 raise ValueError("Native audio close ownership is unavailable")
             path = Path(os.path.abspath(path))
             self.db, created = _storage(path, workspace, report_created=True)
-            descriptor = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
-            self._owner_fd = descriptor
-            info, actual = os.fstat(descriptor), path.stat(follow_symlinks=False)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.geteuid()
-                or info.st_nlink != 1
-                or info.st_mode & 0o077
-                or (info.st_dev, info.st_ino) != (actual.st_dev, actual.st_ino)
-            ):
-                raise ValueError("Native audio storage identity changed")
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._owner_fd = acquire_sqlite_owner_lock(path)
             self.db.execute("PRAGMA busy_timeout=500")
             self.db.execute("PRAGMA synchronous=FULL")
             self.db.execute("BEGIN IMMEDIATE")
@@ -232,7 +220,7 @@ class NativeAudioOwner:
             if self.db is not None:
                 self.db.close()
             if self._owner_fd is not None:
-                os.close(self._owner_fd)
+                release_sqlite_owner_lock(self._owner_fd)
                 self._owner_fd = None
             raise _error(503) from None
 
@@ -1018,7 +1006,7 @@ class NativeAudioOwner:
             self.db.close()
             self._db_closed = True
             if self._owner_fd is not None:
-                os.close(self._owner_fd)
+                release_sqlite_owner_lock(self._owner_fd)
                 self._owner_fd = None
             self._closed = True
             self._clips.clear()

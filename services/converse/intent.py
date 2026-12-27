@@ -4,14 +4,29 @@ Both native owner-control paths use this small record. Writes hold a nonblocking
 file lock only for the atomic update, never for model loading or network I/O.
 """
 
-import fcntl
 import json
 import os
 import secrets
-import stat
+import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+
+from core.platform.fs import (
+    atomic_replace,
+    fsync_dir,
+    has_reparse_point_ancestor,
+    is_reparse_point,
+    open_dir_nofollow,
+    open_nofollow,
+)
+from core.platform.locking import lock_fd, unlock_fd
+from core.platform.security import (
+    SecurityBoundaryError,
+    ensure_owner_dir,
+    harden_owner_only,
+    verify_owner_only,
+)
 
 _MAX_BYTES = 4096
 _MAX_REVISION = (1 << 63) - 1
@@ -36,15 +51,11 @@ class OwnerIntentConflict(ValueError):
 
 
 def _private_file(fd):
-    info = os.fstat(fd)
-    if (
-        not stat.S_ISREG(info.st_mode)
-        or info.st_nlink != 1
-        or info.st_mode & 0o077
-        or info.st_uid != os.geteuid()
-    ):
-        raise ValueError("Owner intent requires owner-only regular files")
-    return info
+    try:
+        verify_owner_only(fd, is_dir=False, label="Owner intent")
+    except SecurityBoundaryError as exc:
+        raise ValueError("Owner intent requires owner-only regular files") from exc
+    return os.fstat(fd)
 
 
 def _unique_fields(pairs):
@@ -63,7 +74,13 @@ class ConverseIntent:
         self.path = Path(path) if path is not None else None
         self._record = IntentRecord(initial_enabled, 0)
         if self.path is not None:
-            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if sys.platform == "win32":
+                if not is_reparse_point(self.path.parent) and not has_reparse_point_ancestor(
+                    self.path.parent
+                ):
+                    ensure_owner_dir(self.path.parent)
+            elif not os.path.lexists(self.path.parent):
+                ensure_owner_dir(self.path.parent)
             with self._locked() as directory:
                 try:
                     self._read(directory)
@@ -72,11 +89,14 @@ class ConverseIntent:
 
     @contextmanager
     def _directory(self):
-        fd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = open_dir_nofollow(self.path.parent)
         try:
-            info = os.fstat(fd)
-            if info.st_uid != os.geteuid() or info.st_mode & 0o022:
-                raise ValueError("Owner intent directory must be owned and not writable by others")
+            try:
+                verify_owner_only(fd, is_dir=True, label="Owner intent directory")
+            except SecurityBoundaryError as exc:
+                raise ValueError(
+                    "Owner intent directory must be owned and not writable by others"
+                ) from exc
             yield fd
         finally:
             os.close(fd)
@@ -84,25 +104,44 @@ class ConverseIntent:
     @contextmanager
     def _locked(self):
         with self._directory() as directory:
-            fd = os.open(
-                self.path.name + ".lock",
-                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-                0o600,
-                dir_fd=directory,
-            )
+            created = False
             try:
+                fd = open_nofollow(
+                    self.path.name + ".lock",
+                    os.O_RDWR | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                    dir_fd=directory,
+                )
+                created = True
+            except FileExistsError:
+                fd = open_nofollow(
+                    self.path.name + ".lock",
+                    os.O_RDWR,
+                    0o600,
+                    dir_fd=directory,
+                )
+            try:
+                if created:
+                    harden_owner_only(fd, is_dir=False)
                 _private_file(fd)
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                # Closing the descriptor releases the per-write lock on every path.
-                yield directory
+                lock_fd(fd, exclusive=True, nonblocking=True)
+                try:
+                    # Closing the descriptor releases the per-write lock on every path.
+                    yield directory
+                finally:
+                    try:
+                        unlock_fd(fd)
+                    except OSError:
+                        pass
             finally:
                 os.close(fd)
 
     def _read(self, directory):
-        fd = os.open(
+        fd = open_nofollow(
             self.path.name,
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            os.O_RDONLY,
             dir_fd=directory,
+            share_for_replace=True,
         )
         try:
             info = _private_file(fd)
@@ -127,23 +166,26 @@ class ConverseIntent:
             os.close(fd)
 
     def _write(self, directory, record):
+        from core.platform.fs import unlink_nofollow
+
         name = ".converse-intent-" + secrets.token_hex(16)
-        fd = os.open(
+        fd = open_nofollow(
             name,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
             0o600,
             dir_fd=directory,
         )
         try:
+            harden_owner_only(fd, is_dir=False)
             with os.fdopen(fd, "wb") as stream:
                 stream.write(json.dumps(record.__dict__, separators=(",", ":")).encode())
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(name, self.path.name, src_dir_fd=directory, dst_dir_fd=directory)
-            os.fsync(directory)
+            atomic_replace(name, self.path.name, src_dir_fd=directory, dst_dir_fd=directory)
+            fsync_dir(directory)
         finally:
             try:
-                os.unlink(name, dir_fd=directory)
+                unlink_nofollow(name, dir_fd=directory)
             except FileNotFoundError:
                 pass
 

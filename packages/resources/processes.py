@@ -37,6 +37,7 @@ import re
 import secrets
 import signal
 import sys
+import sysconfig
 import time
 import weakref
 from collections.abc import Awaitable, Callable, Mapping
@@ -48,6 +49,8 @@ from types import MappingProxyType
 from typing import Any
 
 from packages.resources._bootstrap_protocol import BOOTSTRAP_ENTRY, BOOTSTRAP_ENTRY_FLAG
+
+IS_WINDOWS = sys.platform == "win32"
 
 __all__ = ["MAX_WORKERS", "TAIL_MAX_BYTES", "WorkerIdentity", "WorkerManager", "WorkerSpec"]
 
@@ -84,7 +87,9 @@ def _utcnow() -> str:  # single timestamp source for transitions/evidence
 
 
 def _pidfd_supported() -> bool:
-    """True when stable pidfd signalling is available (required before spawn)."""
+    """True when stable pidfd signalling (or Win32 Job/hProcess custody) is available."""
+    if IS_WINDOWS:
+        return True
     return hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
 
 
@@ -105,6 +110,11 @@ class WorkerSpec:
     env: Mapping[str, str] | None = None
     startup_timeout_s: float = 30.0
     stop_timeout_s: float = 3.0
+    sandbox_profile: str | None = None
+    sandbox_ro_dirs: tuple[Path, ...] = ()
+    sandbox_rw_dirs: tuple[Path, ...] = ()
+    sandbox_ro_files: tuple[Path, ...] = ()
+    sandbox_memory_bytes: int | None = None
 
     def __post_init__(self) -> None:
         wid = self.id
@@ -163,7 +173,18 @@ class WorkerSpec:
 
     def child_env(self) -> dict[str, str]:
         """Minimal explicit child environment plus owner-provided entries."""
-        env = {"PATH": DEFAULT_PATH, "LANG": DEFAULT_LANG}
+        if IS_WINDOWS:
+            sys_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+            env = {
+                "PATH": f"{sys_root}\\System32;{sys_root}",
+                "SystemRoot": sys_root,
+                "WINDIR": sys_root,
+            }
+            for k in ("LOCALAPPDATA", "TEMP", "TMP"):
+                if k in os.environ:
+                    env[k] = os.environ[k]
+        else:
+            env = {"PATH": DEFAULT_PATH, "LANG": DEFAULT_LANG}
         if self.env:
             env.update(self.env)
         return env
@@ -605,6 +626,10 @@ def _verify_bootstrap(pid: int, nonce: str, bootstrap: str) -> tuple[int | None,
 
 
 def _mem_available_bytes() -> int | None:
+    if IS_WINDOWS:
+        from packages.resources._win32_job import mem_available_bytes
+
+        return mem_available_bytes()
     try:
         with open("/proc/meminfo", "rb") as fh:
             for line in fh.read().split(b"\n"):
@@ -613,6 +638,60 @@ def _mem_available_bytes() -> int | None:
     except (OSError, ValueError, IndexError):
         pass
     return None
+
+
+class _Win32ProcessAdapter:
+    """Async-compatible handle-backed process adapter on Windows."""
+
+    def __init__(
+        self,
+        pid: int,
+        process_handle: int,
+        job_handle: int,
+        stdout_handle: int | None,
+        stderr_handle: int | None,
+    ) -> None:
+        self.pid = pid
+        self._h_process = process_handle
+        self._h_job = job_handle
+        self._h_stdout = stdout_handle
+        self._h_stderr = stderr_handle
+        self._returncode: int | None = None
+
+    @property
+    def returncode(self) -> int | None:
+        if self._returncode is not None:
+            return self._returncode
+        if not self._h_process:
+            return self._returncode
+        from packages.resources._win32_job import wait_process_handle
+
+        code = wait_process_handle(self._h_process, 0)
+        if code is not None:
+            self._returncode = code
+        return self._returncode
+
+    async def wait(self) -> int:
+        while self.returncode is None:
+            await asyncio.sleep(0.01)
+        return int(self._returncode)
+
+    def kill(self) -> None:
+        from packages.resources._win32_job import terminate_job, terminate_process_handle
+
+        if self._h_job:
+            terminate_job(self._h_job, 1)
+        if self._h_process and self.returncode is None:
+            terminate_process_handle(self._h_process, 1)
+
+    def send_signal(self, sig: int) -> None:
+        if sig == signal.CTRL_BREAK_EVENT:
+            import ctypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GenerateConsoleCtrlEvent(1, self.pid)
+        else:
+            self.kill()
 
 
 @dataclass(frozen=True, eq=False)
@@ -652,7 +731,12 @@ class _Managed:
     pending_fds: list[int] = field(default_factory=list)
     pending_obj: Any | None = None
     identity: WorkerIdentity | None = None
-    identity_process: asyncio.subprocess.Process | None = None
+    identity_process: Any | None = None
+    win32_process_handle: int | None = None
+    win32_job_handle: int | None = None
+    win32_stdout_handle: int | None = None
+    win32_stderr_handle: int | None = None
+    win32_grant_handle: int | None = None
 
 
 ReadinessProbe = Callable[[WorkerSpec, asyncio.subprocess.Process], bool | Awaitable[bool]]
@@ -711,6 +795,15 @@ class WorkerManager:
             raise MediaProcessError("bad_packet")
         if not launch._verified or launch._managed is None:
             return False
+        if IS_WINDOWS:
+            from packages.resources._win32_job import terminate_job, terminate_process_handle
+
+            sent = False
+            if launch._win32_job_owner and launch._win32_job_owner.fd:
+                sent = terminate_job(launch._win32_job_owner.fd, 1) or sent
+            if launch._win32_proc_owner and launch._win32_proc_owner.fd:
+                sent = terminate_process_handle(launch._win32_proc_owner.fd, 1) or sent
+            return sent
         sent = False
         owners = [launch._leader, *launch._members.values()]
         for owner in owners:
@@ -736,6 +829,12 @@ class WorkerManager:
         self._closed = False
         self._identities: weakref.WeakSet[WorkerIdentity] = weakref.WeakSet()
         self._operation_owners = set()
+        if IS_WINDOWS:
+            from core.platform.process import SupervisorJob
+
+            self._supervisor_job: SupervisorJob | None = SupervisorJob(kill_on_close=True)
+        else:
+            self._supervisor_job = None
 
     def retain_operations(self, owner):
         """Enroll original late spawn/reaper handles, never resident readers."""
@@ -788,7 +887,7 @@ class WorkerManager:
                 "owned_pid": pid,
                 "owned_pgid": managed.pgid,
                 "error": error,
-                "rss_bytes": _rss_bytes(pid)
+                "rss_bytes": self._managed_rss(managed)
                 if pid is not None and self._identity_ok(managed)
                 else None,
                 "group_rss_bytes": self._group_rss(managed),
@@ -811,7 +910,44 @@ class WorkerManager:
         }
 
     @staticmethod
+    def _managed_rss(managed: _Managed) -> int | None:
+        if IS_WINDOWS:
+            if not managed.win32_process_handle:
+                return None
+            from packages.resources._win32_job import process_rss_bytes
+
+            return process_rss_bytes(managed.win32_process_handle)
+        if managed.process is None:
+            return None
+        return _rss_bytes(managed.process.pid)
+
+    @staticmethod
     def _group_rss(managed: _Managed) -> int | None:
+        if IS_WINDOWS:
+            if not managed.win32_job_handle or not WorkerManager._identity_ok(managed):
+                return None
+            from packages.resources._win32_job import (
+                close_handle,
+                open_process_handle,
+                process_rss_bytes,
+                query_job_pids,
+            )
+
+            total = 0
+            any_ok = False
+            for pid in query_job_pids(managed.win32_job_handle):
+                h = open_process_handle(pid)
+                if h:
+                    try:
+                        val = process_rss_bytes(h)
+                        if val is not None:
+                            total += val
+                            any_ok = True
+                    finally:
+                        close_handle(h)
+            if any_ok:
+                return total
+            return WorkerManager._managed_rss(managed)
         if managed.pgid is None or not WorkerManager._identity_ok(managed):
             return None
         members, _ = _scan_group(managed.pgid)
@@ -824,8 +960,27 @@ class WorkerManager:
 
         Asyncio child watchers may reap exited children automatically, so a
         numeric PID alone proves nothing; this requires the verified pidfd plus
-        ppid/session/group/starttime. Gates member adoption and measurement.
+        ppid/session/group/starttime (or retained Win32 hProcess + creation time).
         """
+        if IS_WINDOWS:
+            if (
+                managed.process is None
+                or managed.pgid is None
+                or managed.leader_starttime is None
+                or not managed.win32_process_handle
+                or not managed.granted
+            ):
+                return False
+            from packages.resources._win32_job import verify_process_handle
+
+            return (
+                verify_process_handle(
+                    managed.win32_process_handle,
+                    expected_pid=managed.process.pid,
+                    expected_creation_time=managed.leader_starttime,
+                )
+                is not None
+            )
         if (
             managed.process is None
             or managed.pgid is None
@@ -966,6 +1121,11 @@ class WorkerManager:
                         failures.append(f"{wid}:{result.get('error')}")
                 except Exception as exc:  # keep stopping every other worker
                     failures.append(f"{wid}:{type(exc).__name__}")
+            if self._supervisor_job is not None:
+                try:
+                    self._supervisor_job.close()
+                except Exception:
+                    pass
             if failures:
                 raise RuntimeError(
                     f"close incomplete; attempted all workers: {'; '.join(failures)}"
@@ -999,6 +1159,8 @@ class WorkerManager:
             or managed.member_fds
             or managed.granted
             or managed.grant_w is not None
+            or managed.win32_process_handle is not None
+            or managed.win32_job_handle is not None
         ):
             clean, reason = self._quiesced(managed)
             if not clean:
@@ -1013,6 +1175,8 @@ class WorkerManager:
             LOG.warning("worker failed: id=%s category=%s", managed.spec.id, "unsupported-platform")
             return {"ok": False, "worker_id": worker_id, "error": "unsupported-platform"}
         t0 = time.monotonic()
+        if IS_WINDOWS:
+            return await self._start_win32_locked(managed, worker_id, t0)
         spec = managed.spec
         managed.state, managed.ready, managed.readiness, managed.error = (
             "starting",
@@ -1192,10 +1356,20 @@ class WorkerManager:
                 await asyncio.wait_for(proc.wait(), timeout=REAP_GRACE_S)
             except BaseException:
                 pass
+            if IS_WINDOWS and proc.returncode is None:
+                try:
+                    await self._emergency_cleanup(managed)
+                except BaseException:
+                    pass
             try:
                 await self._finalize_pipes(managed)
             except BaseException:
                 pass
+            if IS_WINDOWS:
+                try:
+                    self._release_handles(managed)
+                except BaseException:
+                    pass
         managed.state, managed.ready, managed.readiness = "failed", False, "failed"
         managed.error = "ownership-unverified"
         self._note(managed, "failed", time.monotonic() - t0)
@@ -1347,6 +1521,316 @@ class WorkerManager:
         except (TimeoutError, Exception):
             pass
 
+    async def _start_win32_locked(
+        self, managed: _Managed, worker_id: str, t0: float
+    ) -> dict[str, Any]:
+        from packages.resources._win32_job import (
+            assign_process_to_job,
+            cancel_io_handle,
+            close_handle,
+            create_anonymous_pipe,
+            create_job_object,
+            open_nul_handle,
+            pipe_available_bytes,
+            read_handle,
+            resume_and_close_thread,
+            spawn_suspended_process,
+            terminate_job,
+            terminate_process_handle,
+            verify_process_handle,
+            write_handle_all,
+        )
+
+        spec = managed.spec
+        managed.state, managed.ready, managed.readiness, managed.error = (
+            "starting",
+            False,
+            "starting",
+            None,
+        )
+        managed.stdout_tail.clear()
+        managed.stderr_tail.clear()
+        managed.granted = False
+        managed.leader_fd = None
+        managed.leader_starttime = None
+        nonce = secrets.token_hex(16)
+        bootstrap = _bootstrap_path()
+        bootstrap_python = sys.executable
+        child_argv = list(spec.argv)
+        child_env = spec.child_env()
+        extra_ro_dirs = list(spec.sandbox_ro_dirs)
+        if spec.sandbox_profile is not None and os.path.normcase(
+            os.path.abspath(sys.prefix)
+        ) != os.path.normcase(os.path.abspath(sys.base_prefix)):
+            base_py = os.path.abspath(os.path.join(sys.base_prefix, "python.exe"))
+            if os.path.isfile(base_py):
+                bootstrap_python = base_py
+                if child_argv and os.path.normcase(
+                    os.path.abspath(child_argv[0])
+                ) == os.path.normcase(os.path.abspath(sys.executable)):
+                    child_argv[0] = base_py
+                site_dirs: list[str] = []
+                for key in ("purelib", "platlib"):
+                    p = sysconfig.get_path(key)
+                    if p and os.path.isdir(p):
+                        ap = os.path.abspath(p)
+                        if not any(
+                            os.path.normcase(ap) == os.path.normcase(existing)
+                            for existing in site_dirs
+                        ):
+                            site_dirs.append(ap)
+                if site_dirs:
+                    existing_pp = [
+                        p for p in child_env.get("PYTHONPATH", "").split(os.pathsep) if p
+                    ]
+                    merged_pp = list(existing_pp)
+                    for sd in site_dirs:
+                        if not any(
+                            os.path.normcase(sd) == os.path.normcase(ep) for ep in merged_pp
+                        ):
+                            merged_pp.append(sd)
+                    child_env["PYTHONPATH"] = os.pathsep.join(merged_pp)
+                venv_prefix = Path(os.path.abspath(sys.prefix))
+                if venv_prefix.is_dir() and not any(
+                    os.path.normcase(str(venv_prefix)) == os.path.normcase(os.path.abspath(d))
+                    for d in extra_ro_dirs
+                ):
+                    extra_ro_dirs.append(venv_prefix)
+        try:
+            raw = json.dumps(
+                {
+                    "nonce": nonce,
+                    "parent_pid": os.getpid(),
+                    "argv": child_argv,
+                    "cwd": str(spec.cwd),
+                    "env": child_env,
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+        except Exception:
+            return await self._fail_start(managed, t0, "spawn-failed")
+        if len(raw) > MAX_CONFIG_BYTES:
+            return await self._fail_start(managed, t0, "spawn-failed")
+
+        stdin_nul = None
+        stdout_r = stdout_w = stderr_r = stderr_w = None
+        grant_r = grant_w = config_r = config_w = None
+        worker_job = h_proc = h_thread = None
+        try:
+            stdin_nul = open_nul_handle(write=False, inherit=True)
+            stdout_r, stdout_w = create_anonymous_pipe(inherit_read=False, inherit_write=True)
+            stderr_r, stderr_w = create_anonymous_pipe(inherit_read=False, inherit_write=True)
+            grant_r, grant_w = create_anonymous_pipe(inherit_read=True, inherit_write=False)
+            config_r, config_w = create_anonymous_pipe(inherit_read=True, inherit_write=False)
+
+            worker_job = create_job_object(
+                kill_on_close=True,
+                memory_bytes=spec.sandbox_memory_bytes,
+                active_process_limit=1 if spec.sandbox_profile is not None else None,
+                ui_limit_all=spec.sandbox_profile is not None,
+            )
+            h_proc, h_thread, pid, _ = spawn_suspended_process(
+                [
+                    bootstrap_python,
+                    bootstrap,
+                    "--win32-pipes",
+                    str(grant_r),
+                    str(config_r),
+                    nonce,
+                    BOOTSTRAP_ENTRY_FLAG,
+                ],
+                cwd=spec.cwd,
+                env=child_env,
+                inherit_handles=(grant_r, config_r),
+                stdin_handle=stdin_nul,
+                stdout_handle=stdout_w,
+                stderr_handle=stderr_w,
+                appcontainer_profile=spec.sandbox_profile,
+                appcontainer_ro_dirs=tuple(extra_ro_dirs),
+                appcontainer_rw_dirs=spec.sandbox_rw_dirs,
+                appcontainer_ro_files=spec.sandbox_ro_files,
+            )
+            # Verify hProcess identity while thread is suspended (zero worker code ran).
+            verified = verify_process_handle(h_proc, expected_pid=pid)
+            if verified is None:
+                terminate_process_handle(h_proc, 1)
+                close_handle(h_thread)
+                h_thread = None
+                close_handle(h_proc)
+                h_proc = None
+                raise RuntimeError("Suspended process verification failed")
+            _, start_time, _ = verified
+
+            if self._supervisor_job is not None and self._supervisor_job.handle:
+                assign_process_to_job(self._supervisor_job.handle, h_proc)
+            assign_process_to_job(worker_job, h_proc)
+
+            resume_and_close_thread(h_thread)
+            h_thread = None
+        except Exception:
+            for h in (
+                h_thread,
+                stdin_nul,
+                stdout_w,
+                stderr_w,
+                grant_r,
+                config_r,
+                grant_w,
+                config_w,
+                stdout_r,
+                stderr_r,
+            ):
+                close_handle(h)
+            if h_proc is not None:
+                terminate_process_handle(h_proc, 1)
+                close_handle(h_proc)
+            if worker_job is not None:
+                terminate_job(worker_job, 1)
+                close_handle(worker_job)
+            managed.process = None
+            managed.pgid = None
+            return await self._fail_start(managed, t0, "spawn-failed")
+        finally:
+            # Close parent's copies of child-inherited handles immediately.
+            for h in (stdin_nul, stdout_w, stderr_w, grant_r, config_r):
+                close_handle(h)
+
+        proc_adapter = _Win32ProcessAdapter(pid, h_proc, worker_job, stdout_r, stderr_r)
+        managed.process = proc_adapter
+        managed.pgid = pid
+        managed.win32_process_handle = h_proc
+        managed.win32_job_handle = worker_job
+        managed.win32_stdout_handle = stdout_r
+        managed.win32_stderr_handle = stderr_r
+        managed.win32_grant_handle = grant_w
+
+        try:
+            remaining = t0 + float(spec.startup_timeout_s) - time.monotonic()
+            if remaining <= 0:
+                raise ValueError
+            entry = bytearray()
+            async with asyncio.timeout(remaining):
+                while len(entry) < len(BOOTSTRAP_ENTRY):
+                    try:
+                        avail = pipe_available_bytes(stdout_r)
+                    except OSError as exc:
+                        if getattr(exc, "winerror", None) == 109:
+                            raise ValueError from None
+                        raise
+                    if avail > 0:
+                        chunk = read_handle(stdout_r, min(avail, len(BOOTSTRAP_ENTRY) - len(entry)))
+                        if not chunk:
+                            raise ValueError
+                        entry.extend(chunk)
+                    else:
+                        await asyncio.sleep(0.005)
+            if bytes(entry) != BOOTSTRAP_ENTRY or self._closed:
+                raise ValueError
+        except asyncio.CancelledError:
+            close_handle(config_w)
+            close_handle(grant_w)
+            managed.win32_grant_handle = None
+            await self._emergency_cleanup(managed)
+            self._release_handles(managed)
+            managed.pgid = None
+            managed.state = "failed"
+            managed.error = "cancelled"
+            managed.ready = False
+            managed.readiness = "failed"
+            self._note(managed, "failed", time.monotonic() - t0)
+            raise
+        except Exception:
+            close_handle(config_w)
+            close_handle(grant_w)
+            managed.win32_grant_handle = None
+            return await self._fail_unverified(managed, t0)
+
+        recheck = verify_process_handle(h_proc, expected_pid=pid, expected_creation_time=start_time)
+        if recheck is None:
+            close_handle(config_w)
+            close_handle(grant_w)
+            managed.win32_grant_handle = None
+            managed.leader_starttime = None
+            managed.granted = False
+            return await self._fail_unverified(managed, t0)
+
+        managed.leader_starttime = start_time
+        managed.identity = WorkerIdentity(worker_id, pid, start_time)
+        managed.identity_process = proc_adapter
+        self._identities.add(managed.identity)
+        try:
+            write_handle_all(grant_w, GRANT_BYTE)
+        except OSError:
+            close_handle(config_w)
+            close_handle(grant_w)
+            managed.win32_grant_handle = None
+            return await self._fail_start(managed, t0, "ownership-unverified")
+        close_handle(grant_w)
+        managed.win32_grant_handle = None
+        managed.granted = True
+
+        # Deliver config JSON AFTER GRANT_BYTE so _bootstrap.py is actively
+        # draining config_fd to EOF and >4096-byte payloads never deadlock.
+        try:
+            remaining = t0 + float(spec.startup_timeout_s) - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            async with asyncio.timeout(remaining):
+                await asyncio.to_thread(write_handle_all, config_w, raw)
+        except asyncio.CancelledError:
+            cancel_io_handle(config_w)
+            close_handle(config_w)
+            await self._emergency_cleanup(managed)
+            self._release_handles(managed)
+            managed.pgid = None
+            managed.state = "failed"
+            managed.error = "cancelled"
+            managed.ready = False
+            managed.readiness = "failed"
+            self._note(managed, "failed", time.monotonic() - t0)
+            raise
+        except Exception:
+            cancel_io_handle(config_w)
+            close_handle(config_w)
+            return await self._fail_start(managed, t0, "spawn-failed")
+        close_handle(config_w)
+
+        managed.drains = [
+            asyncio.ensure_future(self._drain_win32(stdout_r, managed.stdout_tail)),
+            asyncio.ensure_future(self._drain_win32(stderr_r, managed.stderr_tail)),
+        ]
+        try:
+            return await self._await_ready(managed, t0)
+        except asyncio.CancelledError:
+            await self._emergency_cleanup(managed)
+            managed.state = "failed"
+            managed.error = "cancelled"
+            managed.ready = False
+            managed.readiness = "failed"
+            self._note(managed, "failed", time.monotonic() - t0)
+            raise
+
+    @staticmethod
+    async def _drain_win32(handle: int | None, tail: bytearray) -> None:
+        if not handle:
+            return
+        from packages.resources._win32_job import pipe_available_bytes, read_handle
+
+        try:
+            while True:
+                avail = pipe_available_bytes(handle)
+                if avail > 0:
+                    chunk = read_handle(handle, min(avail, 8192))
+                    if not chunk:
+                        break
+                    tail += chunk
+                    if len(tail) > TAIL_MAX_BYTES:
+                        del tail[: len(tail) - TAIL_MAX_BYTES]
+                else:
+                    await asyncio.sleep(0.01)
+        except (asyncio.CancelledError, OSError, Exception):
+            return
+
     def _quiesced(self, managed: _Managed) -> tuple[bool, str]:
         """True when no owned process/group remains. Inspects only; never signals."""
         if self._has_pending(managed):
@@ -1354,6 +1838,17 @@ class WorkerManager:
         proc = managed.process
         if proc is not None and proc.returncode is None:
             return False, "cleanup-incomplete"  # old leader still alive: stop first
+        if IS_WINDOWS:
+            from packages.resources._win32_job import query_job_pids, verify_process_handle
+
+            if (
+                managed.win32_process_handle
+                and verify_process_handle(managed.win32_process_handle) is not None
+            ):
+                return False, "cleanup-incomplete"
+            if managed.win32_job_handle and query_job_pids(managed.win32_job_handle):
+                return False, "cleanup-incomplete"
+            return True, ""
         if managed.leader_fd is not None and _pidfd_alive(managed.leader_fd):
             return False, "cleanup-incomplete"
         if any(_pidfd_alive(fd) for fd in managed.member_fds.values()):
@@ -1368,7 +1863,23 @@ class WorkerManager:
 
     @staticmethod
     def _release_handles(managed: _Managed) -> None:
-        """Close pidfds only after verified cleanup."""
+        """Close pidfds (or Win32 Job/process handles) only after verified cleanup."""
+        if IS_WINDOWS:
+            from packages.resources._win32_job import close_handle
+
+            for attr in (
+                "win32_grant_handle",
+                "win32_stdout_handle",
+                "win32_stderr_handle",
+                "win32_job_handle",
+                "win32_process_handle",
+            ):
+                h = getattr(managed, attr)
+                if h is not None:
+                    close_handle(h)
+                    setattr(managed, attr, None)
+            managed.granted = False
+            return
         if managed.leader_fd is not None:
             try:
                 os.close(managed.leader_fd)
@@ -1449,6 +1960,22 @@ class WorkerManager:
             return
 
     async def _finalize_pipes(self, managed: _Managed) -> None:
+        if IS_WINDOWS:
+            from packages.resources._win32_job import cancel_io_handle, close_handle
+
+            for task in managed.drains:
+                if not task.done():
+                    task.cancel()
+            if managed.drains:
+                await asyncio.gather(*managed.drains, return_exceptions=True)
+                managed.drains = []
+            for attr in ("win32_stdout_handle", "win32_stderr_handle"):
+                h = getattr(managed, attr)
+                if h is not None:
+                    cancel_io_handle(h)
+                    close_handle(h)
+                    setattr(managed, attr, None)
+            return
         for task in managed.drains:
             if not task.done():
                 task.cancel()
@@ -1474,6 +2001,8 @@ class WorkerManager:
         A lost leader handle is never reopened numerically. After the leader
         exits only already-adopted handles may be signalled.
         """
+        if IS_WINDOWS:
+            return
         if managed.pgid is None:
             return
         if not self._identity_ok(managed):
@@ -1492,6 +2021,21 @@ class WorkerManager:
 
     def _signal_tracked(self, managed: _Managed, sig: int) -> bool:
         """Send ``sig`` through stable handles only. Never touches a numeric PID."""
+        if IS_WINDOWS:
+            from packages.resources._win32_job import terminate_job, terminate_process_handle
+
+            if sig == signal.SIGTERM:
+                if managed.win32_job_handle:
+                    return terminate_job(managed.win32_job_handle, 1)
+                if managed.win32_process_handle:
+                    return terminate_process_handle(managed.win32_process_handle, 1)
+                return False
+            sent = False
+            if managed.win32_job_handle:
+                sent = terminate_job(managed.win32_job_handle, 1) or sent
+            if managed.win32_process_handle:
+                sent = terminate_process_handle(managed.win32_process_handle, 1) or sent
+            return sent
         sent = False
         proc = managed.process
         if proc is not None and proc.returncode is None and managed.leader_fd is not None:
@@ -1504,6 +2048,13 @@ class WorkerManager:
 
     def _tracked_alive(self, managed: _Managed) -> list[int]:
         """Live tracked member PIDs, pruning dead handles. Never signals numerically."""
+        if IS_WINDOWS:
+            from packages.resources._win32_job import query_job_pids
+
+            if not managed.win32_job_handle:
+                return []
+            leader_pid = managed.process.pid if managed.process is not None else -1
+            return [p for p in query_job_pids(managed.win32_job_handle) if p != leader_pid]
         live = []
         for pid, fd in list(managed.member_fds.items()):
             if _pidfd_alive(fd):
@@ -1518,6 +2069,12 @@ class WorkerManager:
 
     def _diagnostic_scan(self, managed: _Managed) -> tuple[list[int], bool]:
         """Live numeric group members for evidence only. Never signalled."""
+        if IS_WINDOWS:
+            from packages.resources._win32_job import query_job_pids
+
+            if not managed.win32_job_handle:
+                return [], True
+            return query_job_pids(managed.win32_job_handle), True
         if managed.pgid is None:
             return [], True
         members, ok = _scan_group(managed.pgid)
@@ -1572,7 +2129,7 @@ class WorkerManager:
             # nothing owned left to inspect or signal.
             return {"ok": True, "worker_id": worker_id, "already": True}
         pid, pgid = proc.pid, managed.pgid
-        rss_before = _rss_bytes(pid) if self._identity_ok(managed) else None
+        rss_before = self._managed_rss(managed) if self._identity_ok(managed) else None
         group_rss_before = self._group_rss(managed)
         evidence: dict[str, Any] = {
             "pid": pid,
@@ -1688,7 +2245,23 @@ class WorkerManager:
             raise
 
     async def _emergency_cleanup(self, managed: _Managed) -> None:
-        """Best-effort pidfd-only cleanup for cancellation paths. Claims nothing."""
+        """Best-effort pidfd/Job-only cleanup for cancellation paths. Claims nothing."""
+        if IS_WINDOWS:
+            try:
+                self._signal_tracked(managed, signal.SIGTERM)
+            except Exception:
+                pass
+            proc = managed.process
+            if proc is not None:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=KILL_GRACE_S)
+                except (TimeoutError, Exception):
+                    pass
+            try:
+                await self._finalize_pipes(managed)
+            except Exception:
+                pass
+            return
         try:
             self._capture_members(managed)
         except Exception:

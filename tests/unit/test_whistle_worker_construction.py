@@ -1,5 +1,6 @@
 """Production worker wiring with synthetic OS/engine seams; no native load."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +8,10 @@ import pytest
 from packages.providers import whistle_backend, whistle_worker
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX whistle_worker Linux main() path uses sched_setaffinity/resource/AF_UNIX",
+)
 def test_production_worker_enables_streaming_after_isolation_and_keeps_batch(monkeypatch, tmp_path):
     directory = tmp_path / "ipc"
     directory.mkdir(mode=0o700)

@@ -34,6 +34,8 @@ from core.extensions.manifest import CONTRACT, Manifest
 from core.extensions.payloads import check_output_ids, validate_payload
 from core.extensions.sandbox import SandboxLimits, run_selector
 from core.extensions.sourcecheck import decode_source
+from core.platform.fs import is_reparse_point, open_nofollow
+from core.platform.storage import atomic_write_private_bytes
 
 EVAL_LIMITS = SandboxLimits(wall_timeout_s=5.0, cpu_s=10, memory_mb=256)
 RUN_LIMITS = SandboxLimits(wall_timeout_s=10.0, cpu_s=15, memory_mb=256)
@@ -70,19 +72,8 @@ def _sha256(data: bytes) -> str:
 
 
 def _atomic_write_json(path: Path, obj: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(obj, fh, indent=2, sort_keys=True)
-            fh.write("\n")
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    payload = (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    atomic_write_private_bytes(path, payload, mode=0o600)
 
 
 def _gate_baseline_health(
@@ -161,9 +152,9 @@ class Registry:
     def register(self, source_path: Path | str, manifest: Manifest | dict | None = None) -> str:
         """Store immutable content-addressed bytes; return the version ID."""
         src = Path(source_path)
-        if not src.is_file() or src.is_symlink():
+        if not src.is_file() or is_reparse_point(src):
             raise RegistrationError(f"not a regular file: {source_path}")
-        fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = open_nofollow(src, os.O_RDONLY, share_for_replace=True)
         try:
             import stat
 
@@ -309,7 +300,7 @@ class Registry:
         ):
             raise IntegrityError(f"malformed version ID: {version_id!r}")
         vdir = self._versions / version_id
-        if vdir.is_symlink():
+        if is_reparse_point(vdir):
             raise IntegrityError(f"version directory is a symlink: {version_id}")
         if not vdir.is_dir():
             raise IntegrityError(f"unknown version: {version_id}")
@@ -319,7 +310,7 @@ class Registry:
         vdir = self._version_dir(version_id)
         for name in ("source.py", "manifest.json", "meta.json"):
             entry = vdir / name
-            if entry.is_symlink():
+            if is_reparse_point(entry):
                 raise IntegrityError(f"version file is a symlink: {name}")
             if not entry.is_file():
                 raise IntegrityError(f"version file missing: {name}")

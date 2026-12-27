@@ -7,21 +7,20 @@ contains references and reasoning, never endpoints, keys, prompts or permissions
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import hashlib
 import json
 import os
 import re
 import secrets
 import sqlite3
-import stat
-import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
+from core.platform.locking import LockUnavailable
+from core.platform.storage import locked_storage_dir, open_protected_sqlite
 from core.policy import PolicyDenied
 from packages.contracts.models import AgentModelPin, AuxiliaryTask, CatalogModelBinding
 from packages.providers.disclosure import scope_allowed
@@ -57,32 +56,12 @@ class ModelSettingsUnavailable(RuntimeError):
 
 def _embedding_storage(path):
     """Keep trusted path-only embeddings separate from protected host storage."""
-    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
-    created = False
-    try:
-        fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
-        created = True
-    except FileExistsError:
-        # Never recreate an existing authority that disappears during opening.
-        fd = os.open(path, flags)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
-            raise ValueError("Agent model storage must be an owned regular file")
-        # Older trusted embeddings created SQLite files with ordinary umask
-        # permissions. Preserve their existing conversion, on the pinned FD.
-        os.fchmod(fd, 0o600)
-        db = sqlite3.connect(str(path))
-        try:
-            actual = path.stat(follow_symlinks=False)
-            if (actual.st_dev, actual.st_ino) != (info.st_dev, info.st_ino):
-                raise ValueError("Agent model storage identity changed")
-        except BaseException:
-            db.close()
-            raise
-        return db, created
-    finally:
-        os.close(fd)
+    return open_protected_sqlite(
+        path,
+        None,
+        report_created=True,
+        allow_existing_umask_upgrade=True,
+    )
 
 
 @contextmanager
@@ -97,30 +76,17 @@ def _opening_storage(path, workspace):
         # Check before creating or locking any directory. The actual protected
         # opener repeats all host containment/ownership checks unchanged.
         raise ValueError("Provider storage must be outside the worker workspace without aliases")
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        deadline = time.monotonic() + 5
-        while True:
-            try:
-                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise ModelSettingsUnavailable from None
-                time.sleep(0.01)
-        actual, pinned = path.parent.stat(), os.fstat(directory)
-        if (actual.st_dev, actual.st_ino) != (pinned.st_dev, pinned.st_ino):
-            raise ValueError("Agent model storage directory identity changed")
-        # Serialize native creation through initialization, not just SQLite's
-        # transaction: another starter must not observe the creator's empty
-        # file before that creator has published its first authority.
-        if workspace is None:
-            yield _embedding_storage(path)
-        else:
-            yield _protected_storage(path, workspace, report_created=True)
-    finally:
-        os.close(directory)
+        with locked_storage_dir(path, workspace=workspace, timeout_s=5.0):
+            # Serialize native creation through initialization, not just SQLite's
+            # transaction: another starter must not observe the creator's empty
+            # file before that creator has published its first authority.
+            if workspace is None:
+                yield _embedding_storage(path)
+            else:
+                yield _protected_storage(path, workspace, report_created=True)
+    except LockUnavailable:
+        raise ModelSettingsUnavailable from None
 
 
 class ModelSettingsChange(BaseModel):

@@ -9,8 +9,17 @@ import re
 import shutil
 import stat
 import tempfile
+import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+from core.platform.fs import IS_WINDOWS, is_reparse_point
+from core.platform.security import (
+    SecurityBoundaryError,
+    ensure_owner_dir,
+    harden_owner_only,
+    verify_owner_only,
+)
 
 
 @dataclass(frozen=True)
@@ -52,12 +61,17 @@ class SamVideoProjector:
             raise ValueError("Native media registry and video profile required")
         self.media_assets, self.profile = media_assets, profile
         self.work_root = Path(work_root)
-        if not self.work_root.is_absolute() or self.work_root.resolve() != self.work_root:
+        if (
+            not self.work_root.is_absolute()
+            or self.work_root.resolve() != self.work_root
+            or is_reparse_point(self.work_root)
+        ):
             raise ValueError("Protected render root required")
-        self.work_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        info = self.work_root.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ValueError("Private render root required")
+        try:
+            ensure_owner_dir(self.work_root)
+            verify_owner_only(self.work_root, is_dir=True, label=str(self.work_root))
+        except (OSError, SecurityBoundaryError) as exc:
+            raise ValueError("Private render root required") from exc
         self._owners = set()
 
     async def __call__(self, prepared, payload, text, current):
@@ -77,58 +91,61 @@ class SamVideoProjector:
             "profile.json": json.dumps(asdict(self.profile), allow_nan=False).encode(),
         }.items():
             with (directory / name).open("xb") as handle:
-                os.chmod(handle.fileno(), 0o600)
+                harden_owner_only(handle.fileno(), is_dir=False)
                 handle.write(content)
         worker = Path(__file__).with_name("_sam_video_worker.py")
         vendor = Path(__file__).resolve().parents[2] / "packages" / "vendor"
-        argv = [
-            "/usr/bin/bwrap",
-            "--unshare-all",
-            "--die-with-parent",
-            "--new-session",
-            "--cap-drop",
-            "ALL",
-            "--clearenv",
-            "--setenv",
-            "PATH",
-            "/usr/bin:/bin",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--symlink",
-            "usr/lib",
-            "/lib",
-            "--symlink",
-            "usr/lib64",
-            "/lib64",
-            "--symlink",
-            "usr/bin",
-            "/bin",
-            "--ro-bind",
-            "/etc/alternatives",
-            "/etc/alternatives",
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/tmp",
-            "--ro-bind",
-            str(worker),
-            "/worker.py",
-            "--ro-bind",
-            str(vendor),
-            "/parser",
-            "--bind",
-            str(directory),
-            "/work",
-            "--chdir",
-            "/work",
-            "/usr/bin/python3",
-            "-I",
-            "/worker.py",
-        ]
-        operation = asyncio.create_task(self._render(argv, directory))
+        if IS_WINDOWS:
+            operation = asyncio.create_task(self._render_win32(worker, vendor, directory))
+        else:
+            argv = [
+                "/usr/bin/bwrap",
+                "--unshare-all",
+                "--die-with-parent",
+                "--new-session",
+                "--cap-drop",
+                "ALL",
+                "--clearenv",
+                "--setenv",
+                "PATH",
+                "/usr/bin:/bin",
+                "--ro-bind",
+                "/usr",
+                "/usr",
+                "--symlink",
+                "usr/lib",
+                "/lib",
+                "--symlink",
+                "usr/lib64",
+                "/lib64",
+                "--symlink",
+                "usr/bin",
+                "/bin",
+                "--ro-bind",
+                "/etc/alternatives",
+                "/etc/alternatives",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+                "--ro-bind",
+                str(worker),
+                "/worker.py",
+                "--ro-bind",
+                str(vendor),
+                "/parser",
+                "--bind",
+                str(directory),
+                "/work",
+                "--chdir",
+                "/work",
+                "/usr/bin/python3",
+                "-I",
+                "/worker.py",
+            ]
+            operation = asyncio.create_task(self._render(argv, directory))
         self._owners.add(operation)
         cancelled = False
         completed = False
@@ -175,6 +192,69 @@ class SamVideoProjector:
                 self._owners.discard(operation)
                 if completed:
                     shutil.rmtree(directory)
+
+    async def _render_win32(self, worker: Path, vendor: Path, directory: Path):
+        from core.platform import win32_sandbox
+
+        python_exe = win32_sandbox.find_system_python()
+        if not python_exe:
+            raise ValueError("Native SAM render refused; python.exe unavailable")
+        ro_dirs = [vendor]
+        ffmpeg_found = shutil.which("ffmpeg")
+        ffprobe_found = shutil.which("ffprobe")
+        if not ffmpeg_found or not ffprobe_found:
+            raise ValueError("Native SAM render refused; ffmpeg/ffprobe unavailable")
+        ffmpeg_path = Path(os.path.abspath(ffmpeg_found))
+        ffprobe_path = Path(os.path.abspath(ffprobe_found))
+        for tool_path in (ffmpeg_path, ffprobe_path):
+            if is_reparse_point(tool_path) or is_reparse_point(tool_path.parent):
+                raise ValueError(f"Native SAM render refused; unsafe tool path: {tool_path}")
+            if tool_path.parent not in ro_dirs:
+                ro_dirs.append(tool_path.parent)
+        cancel_event = threading.Event()
+        task = asyncio.create_task(
+            asyncio.to_thread(
+                win32_sandbox.run_pure_sandbox,
+                [python_exe, "-I", str(worker), str(vendor), str(ffprobe_path), str(ffmpeg_path)],
+                work_dir=directory,
+                ro_dirs=tuple(ro_dirs),
+                ro_files=(worker,),
+                rw_dirs=(directory,),
+                memory_mb=1536,
+                cpu_s=215,
+                wall_timeout_s=240.0,
+                output_bytes=262_144,
+                cancel_event=cancel_event,
+                allow_child_processes=True,
+            )
+        )
+        try:
+            code, out, err = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancel_event.set()
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except (asyncio.CancelledError, Exception):
+                    pass
+            raise
+        except win32_sandbox.Win32SandboxError as exc:
+            raise ValueError("Native SAM render refused; inspect protected worker receipt") from exc
+        (directory / "worker.log").write_bytes(out + err)
+        if code != 0:
+            raise ValueError("Native SAM render refused; inspect protected worker receipt")
+        path = directory / "highlighted.mp4"
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or not 16 <= info.st_size <= 32 * 1024 * 1024:
+            raise ValueError("Rendered video exceeds its bound")
+        raw = (directory / "receipt.json").read_bytes()
+        if len(raw) > 4096:
+            raise ValueError("Render receipt exceeds its bound")
+        receipt = json.loads(raw)
+        rendered = path.read_bytes()
+        if hashlib.sha256(rendered).hexdigest() != receipt["rendered_sha256"]:
+            raise ValueError("Rendered video changed")
+        return receipt, rendered
 
     async def _render(self, argv, directory):
         process = None

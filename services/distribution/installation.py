@@ -1,7 +1,9 @@
-"""Conservative per-user Linux installation. No runtime dependencies at import time."""
+"""Conservative per-user Linux and Windows 11 installation. No runtime dependencies at import time."""
 
 from __future__ import annotations
 
+import base64
+import ctypes
 import hashlib
 import io
 import json
@@ -10,10 +12,13 @@ import re
 import shlex
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tarfile
 import uuid
+import zipfile
+import zlib
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
@@ -21,6 +26,20 @@ from types import SimpleNamespace
 from typing import Any, cast
 from urllib.parse import urlsplit
 
+from core.platform.fs import atomic_replace, is_reparse_point, open_nofollow
+from core.platform.locking import lock_fd, unlock_fd
+from core.platform.security import (
+    SecurityBoundaryError,
+    ensure_owner_dir,
+    harden_owner_only,
+    is_upgradeable_owner_fd,
+    verify_owner_only,
+)
+
+IS_WINDOWS = sys.platform == "win32"
+WINDOWS_BUILD_MIN = 22000
+CURRENT_POINTER_FILENAME = "current.json"
+UNINSTALL_FINALIZE_FILENAME = ".uninstall-finalize.json"
 MIN_BUBBLEWRAP_VERSION = (0, 6, 1)
 MIN_LIBSECCOMP_VERSION = (2, 5)
 DEFAULT_DPKG_STATUS_PATH = Path("/var/lib/dpkg/status")
@@ -223,7 +242,47 @@ def _venv_available() -> bool:
     return True
 
 
+def _is_windows_admin() -> bool:
+    if not IS_WINDOWS:
+        return False
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32.ConvertStringSidToSidW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.ConvertStringSidToSidW.restype = wintypes.BOOL
+    advapi32.CheckTokenMembership.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.BOOL),
+    ]
+    advapi32.CheckTokenMembership.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+    kernel32.LocalFree.restype = wintypes.HLOCAL
+
+    admin_sid = ctypes.c_void_p()
+    if not advapi32.ConvertStringSidToSidW("S-1-5-32-544", ctypes.byref(admin_sid)):
+        return False
+    try:
+        is_member = wintypes.BOOL(0)
+        if not advapi32.CheckTokenMembership(None, admin_sid, ctypes.byref(is_member)):
+            return False
+        return bool(is_member.value)
+    finally:
+        kernel32.LocalFree(admin_sid)
+
+
+def _is_windowsapps_python(exe_path: Path | str) -> bool:
+    p = Path(exe_path)
+    return "windowsapps" in str(p).lower() or is_reparse_point(p)
+
+
 def missing_system_dependencies() -> list[str]:
+    if IS_WINDOWS:
+        return (
+            [] if _venv_available() else [f"python{sys.version_info[0]}.{sys.version_info[1]}-venv"]
+        )
+
     import ctypes.util
 
     missing: list[str] = []
@@ -694,6 +753,15 @@ def check_outdated_system_blockers(*, probe_subprocesses: bool = False) -> None:
             "(Kinaiya requires Python 3.11-3.14). Please update Python first; "
             "the installer will not update existing system packages for you."
         )
+    if platform.system() == "Windows":
+        win_ver = sys.getwindowsversion()
+        if win_ver.build < WINDOWS_BUILD_MIN:
+            raise InstallError(
+                f"Out-of-date system blocker: Windows build {win_ver.build} is out of date "
+                "(Kinaiya requires Windows 11 build >= 22000). Please update Windows first; "
+                "the installer will not update existing system packages for you."
+            )
+        return
     if platform.system() != "Linux":
         return
     try:
@@ -743,8 +811,55 @@ def preflight(layout, *, allow_missing_dependencies: bool = False):
     import platform
 
     layout.validate()
-    if platform.system() != "Linux":
-        raise InstallError("Native Linux required; Windows/macOS/WSL are not qualified")
+    system = platform.system()
+    if system == "Windows":
+        if _is_windows_admin():
+            raise InstallError(
+                "Do not run the installer as Administrator; run as a standard unprivileged user"
+            )
+        check_outdated_system_blockers(probe_subprocesses=True)
+        if platform.machine().lower() not in {"amd64", "x86_64"} or not (
+            3,
+            11,
+        ) <= sys.version_info[:2] <= (3, 14):
+            raise InstallError("Require x86_64/AMD64 and Python 3.11-3.14 with venv/ensurepip")
+        if _is_windowsapps_python(sys.executable):
+            raise InstallError(
+                "WindowsApps Python alias stub is unsupported; install official Python 3.11-3.14 x64"
+            )
+        if not _venv_available():
+            raise InstallError(
+                f"Python {sys.version_info[0]}.{sys.version_info[1]} lacks venv/ensurepip"
+            )
+        ancestor = next(p for p in [layout.install, *layout.install.parents] if p.exists())
+        if shutil.disk_usage(ancestor).free < 1024**3:
+            raise InstallError(
+                "Insufficient disk: at least 1 GiB free is required for Agent-only staging"
+            )
+        try:
+            probe = subprocess.run(
+                [sys.executable, "-m", "core.platform.win32_sandbox", "--preflight-probe"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if probe.returncode:
+                raise InstallError(
+                    "Win32 AppContainer/LPAC sandbox probe denied; never disable isolation"
+                )
+        except (OSError, subprocess.SubprocessError):
+            raise InstallError(
+                "Win32 AppContainer/LPAC sandbox probe failed; verify Windows 11 AppContainer support"
+            ) from None
+        return {
+            "platform": "windows",
+            "architecture": platform.machine(),
+            "windows_build": int(sys.getwindowsversion().build),
+            "python": platform.python_version(),
+            "sandbox_probe": "passed",
+        }
+    if system != "Linux":
+        raise InstallError("Native Linux or Windows 11 required; macOS/WSL are not qualified")
     if os.geteuid() == 0:
         raise InstallError(
             "Do not run the installer as root; the CLI invokes sudo only for missing dependencies"
@@ -945,6 +1060,8 @@ def _build_role_profile(
             profile["api_key_env"] = credential_env
         if secret_ref is not None:
             profile["secret_ref"] = secret_ref
+        if extra and extra.get("reasoning_effort"):
+            profile["reasoning_effort"] = extra["reasoning_effort"]
     elif selected_kind in {"laya", "native_d1"}:
         if allow_cloud or not local:
             raise InstallError(
@@ -1020,6 +1137,7 @@ def reconfigure_section(
     agent=True,
     decisions=None,
     context_tokens=None,
+    reasoning_effort=None,
     converse_profile=None,
     decisions_profile=None,
 ):
@@ -1084,8 +1202,9 @@ def reconfigure_section(
             )
             res["section"] = target_section
             return res
-        for directory in (layout.config.parent, layout.data, layout.workspace):
-            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for directory in (layout.config.parent, layout.data):
+            ensure_owner_dir(directory, inherit_children=IS_WINDOWS)
+        layout.workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
         with redirect_stdout(io.StringIO()):
             initialize(SimpleNamespace(data_dir=layout.data, config=layout.config))
         init_cfg = json.loads(layout.config.read_text(encoding="utf-8"))
@@ -1100,27 +1219,40 @@ def reconfigure_section(
     config = copy.deepcopy(existing_config)
 
     backup = layout.config.with_name(layout.config.name + ".bak." + uuid.uuid4().hex)
-    with backup.open("xb") as bstream:
-        os.chmod(backup, 0o600)
-        bstream.write(original_config_bytes)
-        bstream.flush()
-        os.fsync(bstream.fileno())
+    bfd = open_nofollow(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        harden_owner_only(bfd)
+        with os.fdopen(bfd, "wb") as bstream:
+            bfd = -1
+            bstream.write(original_config_bytes)
+            bstream.flush()
+            os.fsync(bstream.fileno())
+    finally:
+        if bfd != -1:
+            os.close(bfd)
 
     layout_marker = layout.install / "layout.json"
     layout_backup: Path | None = None
     if target_section == "workspace" and layout_marker.exists():
         original_layout_bytes = layout_marker.read_bytes()
         layout_backup = layout_marker.with_name(layout_marker.name + ".bak." + uuid.uuid4().hex)
-        with layout_backup.open("xb") as lstream:
-            os.chmod(layout_backup, 0o600)
-            lstream.write(original_layout_bytes)
-            lstream.flush()
-            os.fsync(lstream.fileno())
+        lfd = open_nofollow(layout_backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            harden_owner_only(lfd)
+            with os.fdopen(lfd, "wb") as lstream:
+                lfd = -1
+                lstream.write(original_layout_bytes)
+                lstream.flush()
+                os.fsync(lstream.fileno())
+        finally:
+            if lfd != -1:
+                os.close(lfd)
 
     try:
         if target_section == "workspace":
-            for directory in (layout.config.parent, layout.data, layout.workspace):
-                directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            for directory in (layout.config.parent, layout.data):
+                ensure_owner_dir(directory, inherit_children=IS_WINDOWS)
+            layout.workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
             if not (layout.data / "service-tokens.json").exists():
                 load_or_create_tokens(layout.data)
             dist = config.get("distribution")
@@ -1137,6 +1269,7 @@ def reconfigure_section(
                 allow_cloud=allow_cloud,
                 credential_env=credential_env,
                 context_tokens=context_tokens,
+                extra={"reasoning_effort": reasoning_effort} if reasoning_effort else None,
             )
             providers = config.get("providers")
             providers_map = dict(providers) if isinstance(providers, dict) else {}
@@ -1256,6 +1389,7 @@ def setup(
     agent=True,
     decisions=None,
     context_tokens=None,
+    reasoning_effort=None,
     roles=None,
     converse_profile=None,
     decisions_profile=None,
@@ -1277,6 +1411,7 @@ def setup(
             agent=agent,
             decisions=decisions,
             context_tokens=context_tokens,
+            reasoning_effort=reasoning_effort,
             converse_profile=converse_profile,
             decisions_profile=decisions_profile,
         )
@@ -1334,6 +1469,7 @@ def setup(
             allow_cloud=allow_cloud,
             credential_env=credential_env,
             context_tokens=context_tokens,
+            extra={"reasoning_effort": reasoning_effort} if reasoning_effort else None,
         )
     else:
         agent_built = None
@@ -1393,8 +1529,9 @@ def setup(
     else:
         effective_decisions = None
 
-    for directory in (layout.config.parent, layout.data, layout.workspace):
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for directory in (layout.config.parent, layout.data):
+        ensure_owner_dir(directory, inherit_children=IS_WINDOWS)
+    layout.workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
     with redirect_stdout(io.StringIO()):
         initialize(SimpleNamespace(data_dir=layout.data, config=layout.config))
     config = json.loads(layout.config.read_text())
@@ -1430,6 +1567,25 @@ class InstallError(RuntimeError):
     """Actionable refusal; never includes downloaded bodies or secret configuration."""
 
 
+def _windows_local_app_data(home: Path) -> Path:
+    env_local = os.environ.get("LOCALAPPDATA", "").strip()
+    env_user = os.environ.get("USERPROFILE", "").strip()
+    abs_home = os.path.normcase(os.path.abspath(home))
+    if env_local:
+        abs_local = os.path.abspath(env_local)
+        if (env_user and abs_home == os.path.normcase(os.path.abspath(env_user))) or Path(
+            abs_local
+        ).is_relative_to(Path(os.path.abspath(home))):
+            return Path(abs_local)
+    return home / "AppData" / "Local"
+
+
+def _same_path(left: Path | str, right: Path | str) -> bool:
+    a = os.path.abspath(left)
+    b = os.path.abspath(right)
+    return os.path.normcase(a) == os.path.normcase(b) if IS_WINDOWS else a == b
+
+
 @dataclass(frozen=True)
 class Layout:
     install: Path
@@ -1441,6 +1597,16 @@ class Layout:
 
     @classmethod
     def for_home(cls, home: Path, *, install_root: Path | None = None):
+        if IS_WINDOWS:
+            base = _windows_local_app_data(home) / "Kinaiya"
+            return cls(
+                install_root if install_root is not None else base / "install",
+                base / "data",
+                base / "config" / "config.json",
+                home / "Kinaiya Workspace",
+                base / "cache",
+                base / "bin",
+            )
         return cls(
             install_root if install_root is not None else home / ".local/share/kinaiya/install",
             home / ".local/share/kinaiya/data",
@@ -1455,17 +1621,48 @@ class Layout:
         for path in [*roots, self.config]:
             if not path.is_absolute() or any(ord(c) < 32 for c in str(path)):
                 raise InstallError("Locations must be absolute paths without control characters")
-            if path.resolve() != Path(os.path.abspath(path)):
+            if is_reparse_point(path) or not _same_path(path.resolve(), os.path.abspath(path)):
                 raise InstallError("Locations cannot use symlink aliases")
         for i, path in enumerate(roots):
             for other in roots[i + 1 :]:
-                if path == other or path in other.parents or other in path.parents:
+                if IS_WINDOWS:
+                    p_norm = Path(os.path.normcase(os.path.abspath(path)))
+                    o_norm = Path(os.path.normcase(os.path.abspath(other)))
+                    if p_norm == o_norm or p_norm in o_norm.parents or o_norm in p_norm.parents:
+                        raise InstallError(
+                            "Install, data, config, workspace and cache must be disjoint"
+                        )
+                elif path == other or path in other.parents or other in path.parents:
                     raise InstallError(
                         "Install, data, config, workspace and cache must be disjoint"
                     )
 
 
-PROTECTED_INSTALL_ROOTS: frozenset[str] = frozenset(
+def _build_windows_protected_paths() -> tuple[frozenset[str], tuple[str, ...]]:
+    roots: set[str] = {f"{letter}:\\" for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"}
+    trees: set[str] = set()
+    for env_name, default_val in (
+        ("SystemRoot", r"C:\Windows"),
+        ("ProgramFiles", r"C:\Program Files"),
+        ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+        ("ProgramData", r"C:\ProgramData"),
+    ):
+        raw = os.environ.get(env_name) or default_val
+        if raw:
+            norm = os.path.abspath(raw)
+            roots.add(norm)
+            trees.add(norm)
+    user_profile = os.environ.get("USERPROFILE")
+    if user_profile:
+        norm_up = os.path.abspath(user_profile)
+        roots.add(norm_up)
+        up_parent = os.path.dirname(norm_up)
+        if up_parent and up_parent != norm_up:
+            roots.add(up_parent)
+    return frozenset(roots), tuple(sorted(trees))
+
+
+_LINUX_PROTECTED_INSTALL_ROOTS: frozenset[str] = frozenset(
     {
         "/",
         "/bin",
@@ -1489,7 +1686,7 @@ PROTECTED_INSTALL_ROOTS: frozenset[str] = frozenset(
         "/var",
     }
 )
-PROTECTED_INSTALL_TREES: tuple[str, ...] = (
+_LINUX_PROTECTED_INSTALL_TREES: tuple[str, ...] = (
     "/bin",
     "/boot",
     "/dev",
@@ -1505,23 +1702,32 @@ PROTECTED_INSTALL_TREES: tuple[str, ...] = (
     "/sys",
     "/usr",
 )
+if IS_WINDOWS:
+    _WIN_PROTECTED_ROOTS, _WIN_PROTECTED_TREES = _build_windows_protected_paths()
+    PROTECTED_INSTALL_ROOTS: frozenset[str] = _LINUX_PROTECTED_INSTALL_ROOTS | _WIN_PROTECTED_ROOTS
+    PROTECTED_INSTALL_TREES: tuple[str, ...] = _LINUX_PROTECTED_INSTALL_TREES + _WIN_PROTECTED_TREES
+else:
+    PROTECTED_INSTALL_ROOTS = _LINUX_PROTECTED_INSTALL_ROOTS
+    PROTECTED_INSTALL_TREES = _LINUX_PROTECTED_INSTALL_TREES
 
 
 def install_root_marker(home: Path) -> Path:
+    if IS_WINDOWS:
+        return _windows_local_app_data(home) / "Kinaiya" / "config" / "install-root.json"
     return home / ".config/kinaiya/install-root.json"
 
 
 def load_recorded_layout(home: Path) -> Layout | None:
     marker = install_root_marker(home)
-    if marker.is_symlink():
+    if is_reparse_point(marker):
         raise InstallError("Managed install location marker cannot be a symlink alias")
     if marker.exists():
         data = read_json(marker)
         if not isinstance(data, dict) or not isinstance(data.get("install"), str):
             raise InstallError("Malformed install location marker; preserve files for recovery")
         install_path = Path(data["install"])
-        if install_path.is_symlink() or install_path.resolve() != Path(
-            os.path.abspath(install_path)
+        if is_reparse_point(install_path) or not _same_path(
+            install_path.resolve(), os.path.abspath(install_path)
         ):
             raise InstallError("Recorded install root cannot use symlink aliases")
         layout_file = install_path / "layout.json"
@@ -1536,12 +1742,12 @@ def load_recorded_layout(home: Path) -> Layout | None:
             raise InstallError(
                 "Invalid managed layout; preserve existing files for recovery"
             ) from None
-        if layout.install != install_path:
+        if not _same_path(layout.install, install_path):
             raise InstallError("Recorded install root does not match layout receipt")
         layout.validate()
         return layout
-    default_marker = (home / ".local/share/kinaiya/install") / "layout.json"
-    if default_marker.is_symlink():
+    default_marker = Layout.for_home(home).install / "layout.json"
+    if is_reparse_point(default_marker):
         raise InstallError("Managed path alias is unsafe; refusing operation")
     if default_marker.exists():
         saved = read_json(default_marker)
@@ -1564,16 +1770,37 @@ def validate_install_root(
     if not candidate.is_absolute() or any(ord(c) < 32 for c in str(candidate)):
         raise InstallError("Install location must be an absolute path without control characters")
     normalized = Path(os.path.abspath(candidate))
-    if candidate.is_symlink() or candidate.resolve() != normalized:
+    if is_reparse_point(candidate) or not _same_path(candidate.resolve(), normalized):
         raise InstallError("Install location cannot use symlink aliases")
-    posix_str = normalized.as_posix()
-    if posix_str in PROTECTED_INSTALL_ROOTS or any(
-        posix_str == tree or posix_str.startswith(tree + "/") for tree in PROTECTED_INSTALL_TREES
-    ):
-        raise InstallError(f"Refusing protected system root as install location: {normalized}")
-    inferred_home = Path(os.path.abspath(home or layout.config.parent.parent))
-    if normalized == inferred_home or normalized in inferred_home.parents:
-        raise InstallError("Install location cannot be the home directory or its parent")
+    if IS_WINDOWS:
+        norm_win = os.path.normcase(str(normalized)).rstrip("\\/")
+        protected_roots_win = {os.path.normcase(p).rstrip("\\/") for p in PROTECTED_INSTALL_ROOTS}
+        protected_trees_win = tuple(
+            os.path.normcase(p).rstrip("\\/") for p in PROTECTED_INSTALL_TREES if ":" in p
+        )
+        if (
+            normalized.parent == normalized
+            or norm_win in protected_roots_win
+            or any(
+                norm_win == tree or norm_win.startswith(tree + os.sep)
+                for tree in protected_trees_win
+            )
+        ):
+            raise InstallError(f"Refusing protected system root as install location: {normalized}")
+        inferred_home = Path(os.path.normcase(os.path.abspath(home or layout.workspace.parent)))
+        norm_path = Path(os.path.normcase(str(normalized)))
+        if norm_path == inferred_home or norm_path in inferred_home.parents:
+            raise InstallError("Install location cannot be the home directory or its parent")
+    else:
+        posix_str = normalized.as_posix()
+        if posix_str in PROTECTED_INSTALL_ROOTS or any(
+            posix_str == tree or posix_str.startswith(tree + "/")
+            for tree in PROTECTED_INSTALL_TREES
+        ):
+            raise InstallError(f"Refusing protected system root as install location: {normalized}")
+        inferred_home = Path(os.path.abspath(home or layout.config.parent.parent))
+        if normalized == inferred_home or normalized in inferred_home.parents:
+            raise InstallError("Install location cannot be the home directory or its parent")
     updated = Layout(
         normalized,
         layout.data,
@@ -1625,7 +1852,7 @@ def resolve_install_location(
                 requested = invoking_dir
             else:
                 requested = Path(raw)
-            if not requested.is_absolute() or Path(os.path.abspath(requested)) != recorded.install:
+            if not requested.is_absolute() or not _same_path(requested, recorded.install):
                 raise InstallError(
                     f"Existing installation is recorded at {recorded.install}; refusing to relocate existing installation"
                 )
@@ -1680,18 +1907,57 @@ def resolve_install_location(
 def atomic_json(path, value):
     temporary = path.with_name(path.name + "." + uuid.uuid4().hex)
     try:
-        with temporary.open("x", encoding="utf-8") as stream:
-            os.chmod(temporary, 0o600)
-            json.dump(value, stream, indent=2)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        fd = open_nofollow(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            if IS_WINDOWS:
+                harden_owner_only(fd)
+            else:
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                fd = -1
+                json.dump(value, stream, indent=2)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+        finally:
+            if fd != -1:
+                os.close(fd)
+        atomic_replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
 
 
+def setup_artifact(release):
+    from packages.distribution.releases import ReleaseError, select_artifact
+
+    try:
+        return select_artifact(release, "windows", "x86_64", role="setup")
+    except ReleaseError as exc:
+        raise InstallError(f"Release lacks Windows setup artifact: {exc}") from None
+
+
+def desktop_artifact(release):
+    from packages.distribution.releases import ReleaseError, select_artifact
+
+    try:
+        return select_artifact(release, "windows", "x86_64", role="desktop")
+    except ReleaseError as exc:
+        raise InstallError(f"Release lacks Windows desktop artifact: {exc}") from None
+
+
 def source_artifact(release):
+    if IS_WINDOWS:
+        win_artifacts = [
+            a
+            for a in release["artifacts"]
+            if a["platform"] == "windows"
+            and a["architecture"] == "x86_64"
+            and a["name"].endswith("-source.tar.gz")
+        ]
+        if len(win_artifacts) == 1:
+            return win_artifacts[0]
+        if len(win_artifacts) > 1:
+            raise InstallError("Release contains multiple Windows source artifacts")
     artifacts = [
         a
         for a in release["artifacts"]
@@ -1773,10 +2039,204 @@ def unpack_source(archive, destination, artifact):
     return roots[0]
 
 
+MAX_DESKTOP_FILES = 20000
+MAX_DESKTOP_FILE_BYTES = 64 * 1024 * 1024
+MAX_DESKTOP_TOTAL_BYTES = 512 * 1024 * 1024
+_DOS_RESERVED_STEMS = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
+def _validate_pe_x86_64_file(path: Path, *, label: str = "Windows executable") -> bytes:
+    if is_reparse_point(path) or not path.is_file():
+        raise InstallError(f"Invalid {label}: must be a regular non-symlink file")
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_DESKTOP_FILE_BYTES + 1)
+    if not raw or len(raw) > MAX_DESKTOP_FILE_BYTES:
+        raise InstallError(f"{label} exceeds size bound")
+    if len(raw) < 0x40 or raw[:2] != b"MZ":
+        raise InstallError(f"{label} is not a valid PE executable")
+    e_lfanew = struct.unpack_from("<I", raw, 0x3C)[0]
+    if e_lfanew < 0x40 or e_lfanew + 24 > len(raw):
+        raise InstallError(f"{label} has invalid PE header offset")
+    if raw[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+        raise InstallError(f"{label} lacks PE signature")
+    machine = struct.unpack_from("<H", raw, e_lfanew + 4)[0]
+    if machine != 0x8664:
+        raise InstallError(f"{label} must target x86_64 (AMD64)")
+    return raw
+
+
+def _validate_desktop_member_name(name: str) -> PurePosixPath:
+    if (
+        not isinstance(name, str)
+        or not name
+        or len(name) > 240
+        or name.startswith(("/", "\\"))
+        or "\\" in name
+        or ":" in name
+        or any(ord(c) < 32 for c in name)
+    ):
+        raise InstallError("Unsafe desktop archive member name")
+    path = PurePosixPath(name)
+    if not path.parts or path.is_absolute() or name.rstrip("/") != str(path):
+        raise InstallError("Unsafe desktop archive member path")
+    for part in path.parts:
+        if (
+            part in ("", ".", "..")
+            or len(part) > 100
+            or part.startswith(".")
+            or part.endswith((".", " "))
+            or part.split(".")[0].upper() in _DOS_RESERVED_STEMS
+            or not re.fullmatch(r"[a-zA-Z0-9_@+.-]+", part)
+        ):
+            raise InstallError("Unsafe desktop archive member component")
+    return path
+
+
+def unpack_desktop(
+    desktop_zip: Path, destination: Path, artifact: dict[str, Any] | None = None
+) -> Path:
+    from packages.distribution.releases import ReleaseError, verify_artifact
+
+    desktop_zip = Path(desktop_zip)
+    if is_reparse_point(desktop_zip) or not desktop_zip.is_file():
+        raise InstallError("Invalid desktop archive file")
+    if artifact is not None:
+        try:
+            verify_artifact(desktop_zip, artifact)
+        except ReleaseError:
+            raise InstallError("Desktop artifact integrity mismatch (size or SHA-256)") from None
+    else:
+        zip_size = desktop_zip.stat().st_size
+        if zip_size <= 0 or zip_size > MAX_DESKTOP_TOTAL_BYTES:
+            raise InstallError("Desktop archive exceeds size bound")
+
+    destination.mkdir(mode=0o700)
+    if IS_WINDOWS:
+        harden_owner_only(destination, is_dir=True, inherit_for_private_dir=True)
+
+    seen_folded: set[str] = set()
+    extracted_files: set[str] = set()
+    total_bytes = 0
+    try:
+        with desktop_zip.open("rb") as raw_stream, zipfile.ZipFile(raw_stream, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_DESKTOP_FILES:
+                raise InstallError("Desktop archive exceeds entry count bound")
+            for info in infos:
+                if info.flag_bits & 0x1:
+                    raise InstallError("Encrypted desktop archive entries are refused")
+                if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                    raise InstallError("Unsupported desktop archive compression method")
+                unix_mode = (info.external_attr >> 16) & 0o170000
+                if unix_mode == 0o120000:
+                    raise InstallError("Desktop archive symlink entries are refused")
+                if unix_mode not in (0, 0o100000, 0o040000):
+                    raise InstallError("Unsupported desktop archive member type")
+
+                raw_stream.seek(info.header_offset)
+                lhdr = raw_stream.read(30)
+                if len(lhdr) != 30:
+                    raise InstallError("Truncated desktop archive local header")
+                (
+                    sig,
+                    _ver,
+                    l_flags,
+                    l_method,
+                    _mtime,
+                    _mdate,
+                    l_crc,
+                    l_comp,
+                    l_uncomp,
+                    l_nlen,
+                    _xlen,
+                ) = struct.unpack("<IHHHHHIIIHH", lhdr)
+                if sig != 0x04034B50:
+                    raise InstallError("Invalid desktop archive local header signature")
+                if l_flags != info.flag_bits or l_method != info.compress_type:
+                    raise InstallError("Desktop archive local/central metadata mismatch")
+                if (info.flag_bits & 0x08) == 0 and (
+                    l_crc != info.CRC or l_comp != info.compress_size or l_uncomp != info.file_size
+                ):
+                    raise InstallError("Desktop archive local/central size or CRC mismatch")
+                raw_name_bytes = raw_stream.read(l_nlen)
+                if (
+                    len(raw_name_bytes) != l_nlen
+                    or b"\\" in raw_name_bytes
+                    or b"\x00" in raw_name_bytes
+                ):
+                    raise InstallError("Unsafe desktop archive local header filename")
+
+                if info.is_dir():
+                    if info.file_size != 0 or unix_mode == 0o100000:
+                        raise InstallError("Invalid desktop archive directory entry")
+                    stripped = info.filename.rstrip("/")
+                    if stripped:
+                        path = _validate_desktop_member_name(stripped)
+                        target_dir = destination.joinpath(*path.parts)
+                        target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    continue
+
+                path = _validate_desktop_member_name(info.filename)
+                folded = str(path).casefold()
+                if folded in seen_folded:
+                    raise InstallError("Desktop archive member case collision")
+                seen_folded.add(folded)
+                if info.file_size < 0 or info.file_size > MAX_DESKTOP_FILE_BYTES:
+                    raise InstallError("Desktop archive file exceeds size bound")
+
+                target = destination.joinpath(*path.parts)
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                running_crc = 0
+                member_bytes = 0
+                with zf.open(info, "r") as incoming, target.open("xb") as outgoing:
+                    while True:
+                        chunk = incoming.read(
+                            min(1024 * 1024, MAX_DESKTOP_FILE_BYTES - member_bytes + 1)
+                        )
+                        if not chunk:
+                            break
+                        member_bytes += len(chunk)
+                        total_bytes += len(chunk)
+                        if (
+                            member_bytes > MAX_DESKTOP_FILE_BYTES
+                            or total_bytes > MAX_DESKTOP_TOTAL_BYTES
+                        ):
+                            raise InstallError("Desktop archive exceeds decompression bounds")
+                        running_crc = zlib.crc32(chunk, running_crc)
+                        outgoing.write(chunk)
+                if member_bytes != info.file_size or (running_crc & 0xFFFFFFFF) != info.CRC:
+                    raise InstallError("Desktop archive member size or CRC-32 mismatch")
+                if IS_WINDOWS:
+                    harden_owner_only(target)
+                else:
+                    target.chmod(0o700 if path.suffix in {".exe", ".dll"} else 0o600)
+                extracted_files.add(str(path))
+    except InstallError:
+        raise
+    except (zipfile.BadZipFile, OSError, ValueError, RuntimeError, zlib.error):
+        raise InstallError("Unsafe or malformed desktop archive; stage discarded") from None
+
+    required = {"kinaiya_flutter.exe", "flutter_windows.dll", "data/icudtl.dat", "data/app.so"}
+    if not required <= extracted_files or not any(
+        name.startswith("data/flutter_assets/") for name in extracted_files
+    ):
+        raise InstallError("Desktop archive lacks required Flutter runtime files")
+    return destination
+
+
 def prepare_runtime(generation, source):
     from services.distribution.stage_progress import current_reporter
 
-    python = generation / "runtime/bin/python"
+    python = generation / ("runtime/Scripts/python.exe" if IS_WINDOWS else "runtime/bin/python")
     commands = [
         [sys.executable, "-m", "venv", str(generation / "runtime")],
         [
@@ -1837,8 +2297,122 @@ def ports_busy():
     return False
 
 
+def _install_processes_busy(install_root: Path) -> bool:
+    """Detect running processes whose image path resides under layout.install."""
+    if not IS_WINDOWS or not install_root.exists():
+        return False
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    th32cs_snapprocess = 0x00000002
+    process_query_limited_information = 0x1000
+    invalid_handle = ctypes.c_void_p(-1).value
+
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    snap = kernel32.CreateToolhelp32Snapshot(th32cs_snapprocess, 0)
+    if snap == invalid_handle or not snap:
+        return False
+
+    norm_root = os.path.normcase(os.path.abspath(install_root)).rstrip("\\/")
+    self_pid = os.getpid()
+    parent_pid = os.getppid()
+    parent_map: dict[int, int] = {}
+    inside_install: list[tuple[int, Path]] = []
+
+    try:
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            pid = int(entry.th32ProcessID)
+            ppid = int(entry.th32ParentProcessID)
+            if pid > 0:
+                parent_map[pid] = ppid
+            if pid > 0 and pid != self_pid:
+                proc_handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+                if proc_handle:
+                    try:
+                        buf = ctypes.create_unicode_buffer(1024)
+                        buf_len = wintypes.DWORD(len(buf))
+                        if kernel32.QueryFullProcessImageNameW(
+                            proc_handle, 0, buf, ctypes.byref(buf_len)
+                        ):
+                            norm_img = os.path.normcase(os.path.abspath(buf.value))
+                            if norm_img == norm_root or norm_img.startswith(norm_root + os.sep):
+                                inside_install.append((pid, Path(norm_img)))
+                    finally:
+                        kernel32.CloseHandle(proc_handle)
+            ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        kernel32.CloseHandle(snap)
+
+    setup_bin = install_root / "kinaiya-setup.exe"
+    parent_is_venv_shim = any(
+        pid == parent_pid
+        and img_path.name in {"python.exe", "pythonw.exe"}
+        and "runtime" in img_path.parts
+        for pid, img_path in inside_install
+    )
+    grandparent_pid = parent_map.get(parent_pid, 0) if parent_is_venv_shim else 0
+    for pid, img_path in inside_install:
+        is_parent_venv_shim = (
+            pid == parent_pid
+            and img_path.name in {"python.exe", "pythonw.exe"}
+            and "runtime" in img_path.parts
+        )
+        is_parent_setup = pid == parent_pid and _same_path(img_path, setup_bin)
+        is_grandparent_setup = (
+            parent_is_venv_shim
+            and grandparent_pid > 0
+            and pid == grandparent_pid
+            and _same_path(img_path, setup_bin)
+        )
+        if not (is_parent_venv_shim or is_parent_setup or is_grandparent_setup):
+            return True
+    return False
+
+
+def _is_mutation_busy(layout: Layout, busy) -> bool:
+    if busy():
+        return True
+    if busy is ports_busy and _install_processes_busy(layout.install):
+        return True
+    return False
+
+
 def read_json(path):
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > 4 * 1024**2:
+    if is_reparse_point(path) or not path.is_file() or path.stat().st_size > 4 * 1024**2:
         raise InstallError(
             "Missing, oversized or aliased managed metadata; preserve files for recovery"
         )
@@ -1851,9 +2425,21 @@ def read_json(path):
 
 def verify_layout(layout, *, required=True):
     layout.validate()
-    for name in ("layout.json", "generations", "runtime.lock", "pending.json", "recovery.json"):
+    checked_names = (
+        "layout.json",
+        "generations",
+        "runtime.lock",
+        "pending.json",
+        "recovery.json",
+        CURRENT_POINTER_FILENAME,
+        "kinaiya-setup.exe",
+        "shell-integration.json",
+    )
+    for name in checked_names:
         path = layout.install / name
-        if path.is_symlink() or (path.exists() and path.resolve() != path):
+        if is_reparse_point(path) or (
+            path.exists() and not _same_path(path.resolve(), os.path.abspath(path))
+        ):
             raise InstallError("Managed path alias is unsafe; refusing operation")
     marker = layout.install / "layout.json"
     expected = {key: str(value) for key, value in asdict(layout).items()}
@@ -1867,7 +2453,7 @@ def verify_layout(layout, *, required=True):
 def inventory(source):
     result = {}
     for path in sorted(source.rglob("*")):
-        if path.is_symlink():
+        if is_reparse_point(path):
             raise InstallError("Installed source was modified with an unsafe alias")
         if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
             with path.open("rb") as stream:
@@ -1877,28 +2463,118 @@ def inventory(source):
     return result
 
 
+def active_generation_dir(layout: Layout) -> Path | None:
+    """Resolve the active generation directory from current.json (Windows) or current symlink (Linux)."""
+    generations_dir = layout.install / "generations"
+    if IS_WINDOWS:
+        if is_reparse_point(generations_dir):
+            raise InstallError("Current installation pointer is unmanaged")
+        pointer = layout.install / CURRENT_POINTER_FILENAME
+        if not os.path.lexists(pointer):
+            return None
+        if is_reparse_point(pointer) or not pointer.is_file():
+            raise InstallError("Current installation pointer is unmanaged")
+        data = read_json(pointer)
+        if (
+            not isinstance(data, dict)
+            or type(data.get("schema_version")) is not int
+            or data.get("schema_version") != 1
+        ):
+            raise InstallError("Current installation pointer is unmanaged")
+        gen_id = data.get("generation")
+        if not isinstance(gen_id, str) or not re.fullmatch(r"[0-9a-f]{32}", gen_id):
+            raise InstallError("Current installation pointer is unmanaged")
+        generation = generations_dir / gen_id
+        if is_reparse_point(generation):
+            raise InstallError("Current installation pointer is unmanaged")
+        return generation
+    current = layout.install / "current"
+    if not os.path.lexists(current):
+        return None
+    if not current.is_symlink():
+        raise InstallError("Current installation pointer is unmanaged")
+    generation = current.resolve()
+    if generation.parent != generations_dir:
+        raise InstallError("Current installation pointer is unmanaged")
+    return generation
+
+
+def _switch_active_generation(layout: Layout, generation: Path) -> None:
+    if IS_WINDOWS:
+        atomic_json(
+            layout.install / CURRENT_POINTER_FILENAME,
+            {"generation": generation.name, "schema_version": 1},
+        )
+        return
+    link = layout.install / (".current-" + uuid.uuid4().hex)
+    link.symlink_to(generation, target_is_directory=True)
+    os.replace(link, layout.install / "current")
+
+
 def generation_receipt(layout, generation):
     if (
         not re.fullmatch(r"[0-9a-f]{32}", generation.name)
-        or generation.parent != layout.install / "generations"
-        or generation.is_symlink()
-        or generation.resolve() != generation
+        or not _same_path(generation.parent, layout.install / "generations")
+        or is_reparse_point(generation)
+        or not _same_path(generation.resolve(), generation)
     ):
         raise InstallError("Generation is unmanaged or an unsafe alias")
     receipt = read_json(generation / "receipt.json")
+    launch_name = "launch.cmd" if IS_WINDOWS else "launch"
+    launch_path = generation / launch_name
     try:
         validate_release(receipt["release"])
         source = generation / receipt["source"]
         if (
             not source.is_dir()
-            or not source.resolve().is_relative_to(generation)
-            or source.resolve() != source
+            or not source.resolve().is_relative_to(generation.resolve())
+            or not _same_path(source.resolve(), source)
             or inventory(source) != receipt["inventory"]
-            or (generation / "launch").is_symlink()
-            or hashlib.sha256((generation / "launch").read_bytes()).hexdigest()
-            != receipt["launch_sha256"]
+            or is_reparse_point(launch_path)
+            or hashlib.sha256(launch_path.read_bytes()).hexdigest() != receipt["launch_sha256"]
         ):
             raise InstallError("Installed source/launcher was locally modified; refusing update")
+        if "desktop_inventory" in receipt:
+            expected_desktop = receipt["desktop_inventory"]
+            if not isinstance(expected_desktop, dict):
+                raise InstallError("Invalid desktop inventory metadata")
+            desktop_dir = generation / "desktop"
+            if (
+                not desktop_dir.is_dir()
+                or is_reparse_point(desktop_dir)
+                or not desktop_dir.resolve().is_relative_to(generation.resolve())
+                or not _same_path(desktop_dir.resolve(), desktop_dir)
+                or inventory(desktop_dir) != expected_desktop
+            ):
+                raise InstallError("Installed desktop files were locally modified; refusing update")
+        if "setup_sha256" in receipt:
+            expected_setup_sha = receipt["setup_sha256"]
+            if not isinstance(expected_setup_sha, str) or not re.fullmatch(
+                r"[0-9a-f]{64}", expected_setup_sha
+            ):
+                raise InstallError("Invalid setup executable digest metadata")
+            gen_setup_bin = generation / "setup" / "kinaiya-setup.exe"
+            active_gen = active_generation_dir(layout)
+            is_active = active_gen is not None and _same_path(active_gen, generation)
+            if os.path.lexists(gen_setup_bin):
+                if (
+                    is_reparse_point(gen_setup_bin)
+                    or not gen_setup_bin.is_file()
+                    or hashlib.sha256(gen_setup_bin.read_bytes()).hexdigest() != expected_setup_sha
+                ):
+                    raise InstallError(
+                        "Installed setup binary was locally modified; refusing update"
+                    )
+            if is_active or not os.path.lexists(gen_setup_bin):
+                setup_bin = layout.install / "kinaiya-setup.exe"
+                if (
+                    is_reparse_point(setup_bin)
+                    or not setup_bin.is_file()
+                    or hashlib.sha256(setup_bin.read_bytes()).hexdigest() != expected_setup_sha
+                ):
+                    raise InstallError(
+                        "Installed setup binary was locally modified; refusing update"
+                    )
     except (KeyError, TypeError, ValueError):
         raise InstallError("Invalid generation metadata; preserve files for recovery") from None
     return receipt
@@ -1908,12 +2584,9 @@ def current_receipt(layout):
     if not layout.install.exists():
         return None
     verify_layout(layout)
-    current = layout.install / "current"
-    if not os.path.lexists(current):
+    generation = active_generation_dir(layout)
+    if generation is None:
         return None
-    generation = current.resolve()
-    if not current.is_symlink() or generation.parent != layout.install / "generations":
-        raise InstallError("Current installation pointer is unmanaged")
     return generation_receipt(layout, generation)
 
 
@@ -1941,27 +2614,31 @@ def update_plan(current, target):
 
 @contextmanager
 def operation_lock(path, *, shared=False):
-    if path.is_symlink():
+    if is_reparse_point(path):
         raise InstallError("Operation lock cannot be an alias")
-    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    existed = os.path.lexists(path)
+    descriptor = open_nofollow(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        try:
-            if os.name == "nt":
-                import msvcrt
-
-                # Test-host equivalent only. Native installs are Linux-only.
-                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+        if IS_WINDOWS:
+            if not existed:
+                harden_owner_only(descriptor)
             else:
-                import fcntl
-
-                fcntl.flock(
-                    descriptor, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB
-                )
+                try:
+                    verify_owner_only(descriptor, label=str(path))
+                except SecurityBoundaryError:
+                    if not is_upgradeable_owner_fd(descriptor):
+                        raise InstallError("Operation lock has unsafe permissions") from None
+                    harden_owner_only(descriptor)
+        try:
+            lock_fd(descriptor, exclusive=not shared, nonblocking=True)
         except OSError:
             raise InstallError(
                 "Managed services or another update are busy; stop/retry explicitly"
             ) from None
-        yield
+        try:
+            yield
+        finally:
+            unlock_fd(descriptor)
     finally:
         os.close(descriptor)
 
@@ -1976,35 +2653,492 @@ def validate_release(release):
         raise InstallError(f"Invalid release metadata: {exc}") from None
 
 
-def install_release(layout, release, archive, *, prepare=prepare_runtime, busy=ports_busy):
+def install_release(
+    layout,
+    release,
+    archive,
+    *,
+    prepare=prepare_runtime,
+    busy=ports_busy,
+    desktop_zip=None,
+    setup_exe=None,
+    desktop_launcher_exe=None,
+):
     validate_release(release)
     verify_layout(layout, required=False)
     marker = layout.install / "layout.json"
-    layout.install.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ensure_owner_dir(layout.install, inherit_children=IS_WINDOWS)
     if not marker.exists():
         atomic_json(marker, {key: str(value) for key, value in asdict(layout).items()})
     with operation_lock(layout.install / "runtime.lock"):
-        return _install_release(layout, release, archive, prepare=prepare, busy=busy)
+        return _install_release(
+            layout,
+            release,
+            archive,
+            prepare=prepare,
+            busy=busy,
+            desktop_zip=desktop_zip,
+            setup_exe=setup_exe,
+            desktop_launcher_exe=desktop_launcher_exe,
+        )
+
+
+def stage_runtime(
+    layout: Layout,
+    release: dict[str, Any],
+    *,
+    archive: Path | str | None = None,
+    source_dir: Path | str | None = None,
+    desktop_zip: Path | str | None = None,
+    setup_exe: Path | str | None = None,
+    desktop_launcher_exe: Path | str | None = None,
+    prepare=prepare_runtime,
+    busy=ports_busy,
+) -> dict[str, Any]:
+    """Single authoritative runtime, desktop, setup, and launcher staging entrypoint."""
+    if archive is None and source_dir is None:
+        raise InstallError("stage_runtime requires either 'archive' or 'source_dir'")
+    validate_release(release)
+    verify_layout(layout, required=False)
+    marker = layout.install / "layout.json"
+    ensure_owner_dir(layout.install, inherit_children=IS_WINDOWS)
+    if not marker.exists():
+        atomic_json(marker, {key: str(value) for key, value in asdict(layout).items()})
+    with operation_lock(layout.install / "runtime.lock"):
+        _install_release(
+            layout,
+            release,
+            archive,
+            source_dir=source_dir,
+            prepare=prepare,
+            busy=busy,
+            desktop_zip=desktop_zip,
+            setup_exe=setup_exe,
+            desktop_launcher_exe=desktop_launcher_exe,
+        )
+        active_gen = active_generation_dir(layout)
+        assert active_gen is not None
+        return {
+            "generation": active_gen.name,
+            "release": release,
+            "desktop_staged": (active_gen / "desktop" / "kinaiya_flutter.exe").is_file(),
+            "setup_staged": (layout.install / "kinaiya-setup.exe").is_file(),
+            "launcher_staged": (layout.bin / "kinaiya-desktop.exe").is_file(),
+        }
+
+
+def _batch_escape(value: Path | str) -> str:
+    return str(value).replace("%", "%%")
 
 
 def launcher_text(layout):
+    if IS_WINDOWS:
+        # Resolve current.json + receipt.json without `cmd.exe` `call` so `%*`
+        # metacharacters (&, |, ^, quotes) pass verbatim to python.exe.
+        ps_script = (
+            "$ErrorActionPreference='Stop';"
+            "$ProgressPreference='SilentlyContinue';"
+            "$r=$env:KINAIYA_INSTALL_ROOT;"
+            "$ci=Get-Item -LiteralPath (Join-Path $r 'current.json') -Force;"
+            "if(($ci.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){exit 2};"
+            "$c=Get-Content -Raw -LiteralPath $ci.FullName | ConvertFrom-Json;"
+            "if($c.schema_version -ne 1 -or $c.generation -notmatch '^[0-9a-f]{32}$'){exit 2};"
+            "$g=Join-Path (Join-Path $r 'generations') $c.generation;"
+            "$gi=Get-Item -LiteralPath $g -Force;"
+            "if(($gi.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){exit 2};"
+            "$ri=Get-Item -LiteralPath (Join-Path $g 'receipt.json') -Force;"
+            "if(($ri.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){exit 3};"
+            "$rc=Get-Content -Raw -LiteralPath $ri.FullName | ConvertFrom-Json;"
+            "$s=[string]$rc.source;"
+            "if([string]::IsNullOrWhiteSpace($s) -or $s.Contains('..') -or [IO.Path]::IsPathRooted($s)){exit 3};"
+            "$gf=[IO.Path]::GetFullPath($g);"
+            "$sp=[IO.Path]::GetFullPath((Join-Path $gf $s));"
+            "if(-not $sp.StartsWith($gf+[IO.Path]::DirectorySeparatorChar)){exit 3};"
+            "Write-Output ($gf + '|' + $sp)"
+        )
+        ps_b64 = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+        # Read parent cmd.exe PEB CommandLine when invoked via CreateProcess/.cmd so
+        # %ENVVAR% literals (e.g. %PATH%) and quoted metacharacters arrive verbatim
+        # without cmd.exe %* expansion, falling back to %* (sys.argv[1:]) otherwise.
+        py_shim = (
+            "import ctypes,os,runpy,shutil,sys\n"
+            "from ctypes import wintypes as w\n"
+            "def _parse_cl(cl,s,sh,k32):\n"
+            " iq=False;hs=False;i=0;n=len(cl)\n"
+            " while i<n and cl[i].isspace():i+=1\n"
+            " while i<n:\n"
+            "  c=cl[i]\n"
+            "  if c=='\"':iq=not iq\n"
+            "  elif not iq and c.isspace():break\n"
+            "  i+=1\n"
+            " ac=None\n"
+            " while i<n:\n"
+            "  while i<n and cl[i].isspace():i+=1\n"
+            "  if i>=n:break\n"
+            "  t=cl[i:i+2].lower()\n"
+            "  if t=='/s' and (i+2==n or cl[i+2].isspace()):hs=True;i+=2;continue\n"
+            "  if t in ('/c','/k') and (i+2==n or cl[i+2].isspace()):ac=cl[i+2:].lstrip();break\n"
+            "  if cl[i]=='/':\n"
+            "   i+=1\n"
+            "   while i<n and not cl[i].isspace():i+=1\n"
+            "   continue\n"
+            "  break\n"
+            " if ac is None:return None\n"
+            " rm=ac.rstrip()\n"
+            " if (hs and rm.startswith('\"') and rm.endswith('\"')) or (rm.startswith('\"\"') and rm.endswith('\"')) or (rm.startswith('\"') and rm.endswith('\"') and rm.count('\"')==2):rm=rm[1:-1]\n"
+            " iq=False;j=0;rn=len(rm)\n"
+            " while j<rn and rm[j].isspace():j+=1\n"
+            " while j<rn:\n"
+            "  c=rm[j]\n"
+            "  if c=='\"':iq=not iq\n"
+            "  elif not iq and c.isspace():break\n"
+            "  j+=1\n"
+            " tl=rm[j:];iq=False;bs=0\n"
+            " for c in tl:\n"
+            "  if c=='\\\\':bs+=1\n"
+            "  elif c=='\"':\n"
+            "   if (bs&1)==0:iq=not iq\n"
+            "   bs=0\n"
+            "  else:\n"
+            "   bs=0\n"
+            "   if not iq and c in '&|<>':return None\n"
+            " acnt=ctypes.c_int(0);aptr=sh.CommandLineToArgvW(rm,ctypes.byref(acnt))\n"
+            " if not aptr:return None\n"
+            " try:pa=[aptr[k] for k in range(acnt.value)]\n"
+            " finally:k32.LocalFree(aptr)\n"
+            " if not pa:return None\n"
+            " sn=os.path.normcase(os.path.abspath(s));a0=pa[0]\n"
+            " if os.path.isabs(a0):ok=os.path.normcase(os.path.abspath(a0))==sn\n"
+            " else:\n"
+            "  fw=shutil.which(a0)\n"
+            "  ok=(fw is not None and os.path.normcase(os.path.abspath(fw))==sn) or (os.path.splitext(os.path.basename(a0))[0].casefold()==os.path.splitext(os.path.basename(s))[0].casefold())\n"
+            " return pa[1:] if ok else None\n"
+            "def _raw_args():\n"
+            " s=os.environ.get('KINAIYA_CMD','')\n"
+            " if not s or sys.maxsize<=2**32:return None\n"
+            " try:\n"
+            "  k32=ctypes.WinDLL('kernel32',use_last_error=True)\n"
+            "  nt=ctypes.WinDLL('ntdll')\n"
+            "  sh=ctypes.WinDLL('shell32',use_last_error=True)\n"
+            "  k32.OpenProcess.argtypes=[w.DWORD,w.BOOL,w.DWORD];k32.OpenProcess.restype=w.HANDLE\n"
+            "  k32.CloseHandle.argtypes=[w.HANDLE];k32.CloseHandle.restype=w.BOOL\n"
+            "  k32.ReadProcessMemory.argtypes=[w.HANDLE,ctypes.c_void_p,ctypes.c_void_p,ctypes.c_size_t,ctypes.POINTER(ctypes.c_size_t)]\n"
+            "  k32.ReadProcessMemory.restype=w.BOOL\n"
+            "  nt.NtQueryInformationProcess.argtypes=[w.HANDLE,ctypes.c_int,ctypes.c_void_p,w.ULONG,ctypes.POINTER(w.ULONG)]\n"
+            "  nt.NtQueryInformationProcess.restype=ctypes.c_long\n"
+            "  sh.CommandLineToArgvW.argtypes=[w.LPCWSTR,ctypes.POINTER(ctypes.c_int)]\n"
+            "  sh.CommandLineToArgvW.restype=ctypes.POINTER(w.LPWSTR)\n"
+            "  k32.LocalFree.argtypes=[w.HLOCAL];k32.LocalFree.restype=w.HLOCAL\n"
+            "  pid=os.getppid()\n"
+            "  for _ in range(3):\n"
+            "   if not pid:break\n"
+            "   h=k32.OpenProcess(0x1010,False,pid)\n"
+            "   if not h:break\n"
+            "   cl=None;npid=0\n"
+            "   try:\n"
+            "    pbi=(ctypes.c_void_p*6)()\n"
+            "    if nt.NtQueryInformationProcess(h,0,pbi,ctypes.sizeof(pbi),None)==0 and pbi[1]:\n"
+            "     npid=pbi[5] or 0\n"
+            "     pp=ctypes.c_void_p()\n"
+            "     if k32.ReadProcessMemory(h,ctypes.c_void_p(pbi[1]+0x20),ctypes.byref(pp),8,None) and pp.value:\n"
+            "      us=(w.USHORT*2)();pb=ctypes.c_void_p()\n"
+            "      if k32.ReadProcessMemory(h,ctypes.c_void_p(pp.value+0x70),us,4,None) and k32.ReadProcessMemory(h,ctypes.c_void_p(pp.value+0x78),ctypes.byref(pb),8,None) and pb.value:\n"
+            "       nc=us[0]//2\n"
+            "       if 0<nc<=65535:\n"
+            "        buf=ctypes.create_unicode_buffer(nc)\n"
+            "        if k32.ReadProcessMemory(h,pb,buf,us[0],None):cl=buf.value\n"
+            "   finally:k32.CloseHandle(h)\n"
+            "   if cl:\n"
+            "    res=_parse_cl(cl,s,sh,k32)\n"
+            "    if res is not None:return res\n"
+            "   pid=npid\n"
+            "  return None\n"
+            " except Exception:return None\n"
+            "ex=_raw_args()\n"
+            "if ex is None:ex=sys.argv[1:]\n"
+            "os.chdir(os.environ['KINAIYA_SRC'])\n"
+            "sys.argv=['services.launcher','--data-dir',os.environ['KINAIYA_DATA'],'--config',os.environ['KINAIYA_CONFIG'],'--workspace',os.environ['KINAIYA_WORKSPACE'],*ex]\n"
+            "runpy.run_module('services.launcher',run_name='__main__',alter_sys=True)\n"
+        )
+        py_b64 = base64.b64encode(py_shim.encode("ascii")).decode("ascii")
+        ps_finalize = (
+            "$ErrorActionPreference='Stop';"
+            "$ProgressPreference='SilentlyContinue';"
+            "$r=$env:KINAIYA_INSTALL_ROOT;"
+            "$c=Join-Path $r 'current.json';"
+            "if(Test-Path -LiteralPath $c){exit 2};"
+            "$m=Join-Path $r '.uninstall-finalize.json';"
+            "$mi=Get-Item -LiteralPath $m -Force;"
+            "if(($mi.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){exit 2};"
+            "$f=Get-Content -Raw -LiteralPath $mi.FullName | ConvertFrom-Json;"
+            "if($f.schema_version -ne 1 -or $f.generation -notmatch '^[0-9a-f]{32}$'){exit 2};"
+            "$exp=[IO.Path]::GetFullPath((Join-Path (Join-Path $r 'generations') $f.generation)).TrimEnd('\\');"
+            "$cur=[IO.Path]::GetFullPath($env:KINAIYA_GEN).TrimEnd('\\');"
+            "if($exp -ne $cur){exit 2};"
+            "$g=Join-Path $r 'generations';"
+            "if(Test-Path -LiteralPath $g){"
+            "$gi=Get-Item -LiteralPath $g -Force;"
+            "if(($gi.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0){exit 3};"
+            "$ok=$false;"
+            "for($i=0;$i -lt 20;$i++){"
+            "try{[IO.Directory]::Delete($g,$true);$ok=$true;break}"
+            "catch{Start-Sleep -Milliseconds 100}"
+            "};"
+            "if(-not $ok){exit 4}"
+            "};"
+            "Remove-Item -LiteralPath $mi.FullName -Force;"
+            "exit 0"
+        )
+        ps_finalize_b64 = base64.b64encode(ps_finalize.encode("utf-16-le")).decode("ascii")
+        return (
+            "@echo off\r\n"
+            "setlocal\r\n"
+            'set "KINAIYA_CMD=%~f0"\r\n'
+            f'set "KINAIYA_INSTALL_ROOT={_batch_escape(layout.install)}"\r\n'
+            f'set "KINAIYA_DATA={_batch_escape(layout.data)}"\r\n'
+            f'set "KINAIYA_CONFIG={_batch_escape(layout.config)}"\r\n'
+            f'set "KINAIYA_WORKSPACE={_batch_escape(layout.workspace)}"\r\n'
+            'for /f "usebackq tokens=1,2 delims=|" %%A in '
+            '(`"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" '
+            f"-NoProfile -NonInteractive -EncodedCommand {ps_b64}`) do (\r\n"
+            '    set "KINAIYA_GEN=%%A"\r\n'
+            '    set "KINAIYA_SRC=%%B"\r\n'
+            ")\r\n"
+            "if not defined KINAIYA_GEN exit /b 1\r\n"
+            "if not defined KINAIYA_SRC exit /b 1\r\n"
+            'set "PYTHONPATH=%KINAIYA_SRC%"\r\n'
+            f'set "KINAIYA_SHIM={py_b64}"\r\n'
+            '"%KINAIYA_GEN%\\runtime\\Scripts\\python.exe" -X utf8 '
+            "-c \"import base64,os;exec(base64.b64decode(os.environ.pop('KINAIYA_SHIM')))\" %*\r\n"
+            'set "KINAIYA_RC=%ERRORLEVEL%"\r\n'
+            'if "%KINAIYA_RC%"=="0" if not exist "%KINAIYA_INSTALL_ROOT%\\current.json" '
+            'if exist "%KINAIYA_INSTALL_ROOT%\\.uninstall-finalize.json" '
+            "goto :_kinaiya_finalize\r\n"
+            "exit /b %KINAIYA_RC%\r\n"
+            ":_kinaiya_finalize\r\n"
+            'cd /d "%KINAIYA_INSTALL_ROOT%" 2>nul\r\n'
+            '"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" '
+            f"-NoProfile -NonInteractive -EncodedCommand {ps_finalize_b64}\r\n"
+            "if errorlevel 1 exit /b 1\r\n"
+            '(goto) 2>nul & del /f /q "%~f0" & exit /b 0\r\n'
+        )
     return "#!/bin/sh\nexec " + shlex.quote(str(layout.install / "current/launch")) + ' "$@"\n'
 
 
-def _install_release(layout, release, archive, *, prepare, busy):
+def _launch_wrapper_text(layout: Layout, generation: Path, source: Path) -> str:
+    if IS_WINDOWS:
+        py = generation / "runtime" / "Scripts" / "python.exe"
+        return (
+            "@echo off\r\n"
+            "setlocal\r\n"
+            f'set "PYTHONPATH={_batch_escape(source)}"\r\n'
+            f'set "KINAIYA_INSTALL_ROOT={_batch_escape(layout.install)}"\r\n'
+            f'cd /d "{_batch_escape(source)}" || exit /b 1\r\n'
+            f'"{_batch_escape(py)}" -X utf8 -m services.launcher '
+            f'--data-dir "{_batch_escape(layout.data)}" '
+            f'--config "{_batch_escape(layout.config)}" '
+            f'--workspace "{_batch_escape(layout.workspace)}" %*\r\n'
+            "exit /b %ERRORLEVEL%\r\n"
+        )
+    return (
+        "#!/bin/sh\nset -eu\n"
+        + f"cd {shlex.quote(str(source))}\n"
+        + f"export PYTHONPATH={shlex.quote(str(source))}\n"
+        + f"export KINAIYA_INSTALL_ROOT={shlex.quote(str(layout.install))}\n"
+        + "exec "
+        + shlex.quote(str(generation / "runtime/bin/python"))
+        + " -m services.launcher --data-dir "
+        + shlex.quote(str(layout.data))
+        + " --config "
+        + shlex.quote(str(layout.config))
+        + " --workspace "
+        + shlex.quote(str(layout.workspace))
+        + ' "$@"\n'
+    )
+
+
+def _stage_verified_source_dir(
+    source_dir: Path, destination: Path, release: dict[str, Any]
+) -> Path:
+    source_dir = Path(source_dir)
+    if is_reparse_point(source_dir) or not source_dir.is_dir():
+        raise InstallError("Pre-extracted source path must be a non-symlink directory")
+    ident_path = source_dir / "release-identity.json"
+    inv_path = source_dir / "release-inventory.json"
+    if not ident_path.is_file() or not inv_path.is_file():
+        raise InstallError("Pre-extracted source lacks release-identity.json or inventory")
+    ident = read_json(ident_path)
+    if not isinstance(ident, dict) or any(
+        ident.get(k) != v for k, v in release.items() if k != "artifacts"
+    ):
+        raise InstallError("Pre-extracted source identity mismatch")
+    inv = read_json(inv_path)
+    if not isinstance(inv, dict) or inv.get("source_sha") != release["source_sha"]:
+        raise InstallError("Pre-extracted source inventory mismatch")
+    inv_files = inv.get("files")
+    if not isinstance(inv_files, list) or len(inv_files) > 20000:
+        raise InstallError("Pre-extracted source inventory is invalid")
+    expected_hashes: dict[str, str] = {}
+    for entry in inv_files:
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+            raise InstallError("Malformed pre-extracted inventory entry")
+        expected_hashes[entry["name"]] = str(entry.get("sha256") or "")
+
+    actual_inv = inventory(source_dir)
+    for rel_name, expected_sha in expected_hashes.items():
+        if actual_inv.get(rel_name) != expected_sha:
+            raise InstallError("Pre-extracted source file integrity mismatch")
+    allowed_names = set(expected_hashes) | {"release-identity.json", "release-inventory.json"}
+    if set(actual_inv) != allowed_names:
+        raise InstallError("Pre-extracted source contains unexpected or missing files")
+
+    destination.mkdir(mode=0o700)
+    for rel_name in sorted(actual_inv):
+        src_file = source_dir / rel_name
+        dst_file = destination / rel_name
+        dst_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        shutil.copyfile(src_file, dst_file)
+    return destination
+
+
+def _sweep_stale_exe_temps(directory: Path) -> None:
+    if not directory.is_dir() or is_reparse_point(directory):
+        return
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return
+    for item in entries:
+        if (
+            item.name.startswith((".kinaiya-old-", ".kinaiya-uninstall-"))
+            and item.name.endswith(".tmp")
+            and not is_reparse_point(item)
+            and item.is_file()
+        ):
+            try:
+                item.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _is_parent_setup_binary(setup_bin: Path) -> bool:
+    if not IS_WINDOWS:
+        return False
+    from ctypes import wintypes
+
+    parent_pid = os.getppid()
+    if parent_pid <= 0:
+        return False
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    proc = kernel32.OpenProcess(0x1000, False, parent_pid)
+    if not proc:
+        return False
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        buf_len = wintypes.DWORD(len(buf))
+        if kernel32.QueryFullProcessImageNameW(proc, 0, buf, ctypes.byref(buf_len)):
+            return _same_path(buf.value, setup_bin)
+        return False
+    finally:
+        kernel32.CloseHandle(proc)
+
+
+def _atomic_write_owner_binary(src: Path, dest: Path, raw_bytes: bytes) -> str:
+    if is_reparse_point(dest):
+        raise InstallError(f"Refusing to overwrite symlink/reparse target: {dest}")
+    _sweep_stale_exe_temps(dest.parent)
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    if dest.exists() and dest.is_file() and hashlib.sha256(dest.read_bytes()).hexdigest() == digest:
+        if IS_WINDOWS:
+            harden_owner_only(dest)
+        else:
+            dest.chmod(0o700)
+        return digest
+    ensure_owner_dir(dest.parent, inherit_children=IS_WINDOWS)
+    tmp_path = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.tmp")
+    old_backup: Path | None = None
+    try:
+        fd = open_nofollow(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
+        try:
+            if IS_WINDOWS:
+                harden_owner_only(fd)
+            else:
+                os.fchmod(fd, 0o700)
+            with os.fdopen(fd, "wb") as stream:
+                fd = -1
+                stream.write(raw_bytes)
+                stream.flush()
+                os.fsync(stream.fileno())
+        finally:
+            if fd != -1:
+                os.close(fd)
+        try:
+            atomic_replace(tmp_path, dest)
+        except PermissionError:
+            if not IS_WINDOWS or not os.path.lexists(dest):
+                raise
+            old_backup = dest.with_name(f".kinaiya-old-{uuid.uuid4().hex}.tmp")
+            os.replace(dest, old_backup)
+            try:
+                atomic_replace(tmp_path, dest)
+            except BaseException:
+                if os.path.lexists(old_backup) and not os.path.lexists(dest):
+                    try:
+                        os.replace(old_backup, dest)
+                    except OSError:
+                        pass
+                raise
+            try:
+                old_backup.unlink(missing_ok=True)
+            except OSError:
+                pass
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    if IS_WINDOWS:
+        harden_owner_only(dest)
+    return digest
+
+
+def _install_release(
+    layout,
+    release,
+    archive,
+    *,
+    prepare,
+    busy,
+    source_dir=None,
+    desktop_zip=None,
+    setup_exe=None,
+    desktop_launcher_exe=None,
+):
     verify_layout(layout)
+    _clear_stale_uninstall_finalize(layout)
     artifact = source_artifact(release)
-    wrapper = layout.bin / "kinaiya"
+    wrapper_name = "kinaiya.cmd" if IS_WINDOWS else "kinaiya"
+    wrapper = layout.bin / wrapper_name
     wrapper_text = launcher_text(layout)
-    if wrapper.is_symlink() or (wrapper.exists() and wrapper.read_text() != wrapper_text):
+    if is_reparse_point(wrapper) or (
+        wrapper.exists() and wrapper.read_bytes() != wrapper_text.encode("utf-8")
+    ):
         raise InstallError("Refusing to overwrite an unrelated launcher")
     if (layout.install / "pending.json").exists():
         raise InstallError("An interrupted operation needs explicit recovery before update")
     if update_plan(current_receipt(layout), release) == "current":
         return release
-    if busy():
+    if _is_mutation_busy(layout, busy):
         raise InstallError("Services are busy; stop them explicitly. No process will be killed")
-    layout.install.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ensure_owner_dir(layout.install, inherit_children=IS_WINDOWS)
     generations = layout.install / "generations"
     generations.mkdir(exist_ok=True)
     generation = generations / uuid.uuid4().hex
@@ -2013,51 +3147,103 @@ def _install_release(layout, release, archive, *, prepare, busy):
     atomic_json(pending, {"generation": generation.name, "phase": "staging"})
     switched = False
     try:
-        source = unpack_source(archive, generation / "source", artifact)
+        if archive is not None:
+            source = unpack_source(Path(archive), generation / "source", artifact)
+        elif source_dir is not None:
+            source = _stage_verified_source_dir(Path(source_dir), generation / "source", release)
+        else:
+            raise InstallError("Missing source archive or directory")
         prepare(generation, source)
-        launch = generation / "launch"
-        text = (
-            "#!/bin/sh\nset -eu\n"
-            + f"cd {shlex.quote(str(source))}\n"
-            + f"export PYTHONPATH={shlex.quote(str(source))}\n"
-            + f"export KINAIYA_INSTALL_ROOT={shlex.quote(str(layout.install))}\n"
-            + "exec "
-            + shlex.quote(str(generation / "runtime/bin/python"))
-            + " -m services.launcher --data-dir "
-            + shlex.quote(str(layout.data))
-            + " --config "
-            + shlex.quote(str(layout.config))
-            + " --workspace "
-            + shlex.quote(str(layout.workspace))
-            + ' "$@"\n'
-        )
-        launch.write_text(text, encoding="utf-8", newline="\n")
-        launch.chmod(0o700)
-        atomic_json(
-            generation / "receipt.json",
-            {
-                "release": release,
-                "source": str(source.relative_to(generation)).replace("\\", "/"),
-                "inventory": inventory(source),
-                "launch_sha256": hashlib.sha256(launch.read_bytes()).hexdigest(),
-            },
-        )
+
+        desktop_inventory: dict[str, str] | None = None
+        if desktop_zip is not None:
+            desktop_art = desktop_artifact(release)
+            desktop_dir = unpack_desktop(Path(desktop_zip), generation / "desktop", desktop_art)
+            desktop_inventory = inventory(desktop_dir)
+
+        setup_bytes: bytes | None = None
+        if setup_exe is not None:
+            setup_path = Path(setup_exe)
+            has_setup_art = any(
+                a.get("platform") == "windows"
+                and a.get("architecture") == "x86_64"
+                and a.get("role") == "setup"
+                for a in release["artifacts"]
+            )
+            if has_setup_art:
+                from packages.distribution.releases import ReleaseError, verify_artifact
+
+                try:
+                    verify_artifact(setup_path, setup_artifact(release))
+                except ReleaseError:
+                    raise InstallError("Setup executable integrity mismatch") from None
+            setup_bytes = _validate_pe_x86_64_file(setup_path, label="kinaiya-setup.exe")
+
+        launcher_bytes: bytes | None = None
+        launcher_src_path: Path | None = None
+        if desktop_launcher_exe is not None:
+            launcher_src_path = Path(desktop_launcher_exe)
+            launcher_bytes = _validate_pe_x86_64_file(
+                launcher_src_path, label="kinaiya-desktop.exe"
+            )
+        elif (generation / "desktop" / "kinaiya-desktop.exe").is_file():
+            launcher_src_path = generation / "desktop" / "kinaiya-desktop.exe"
+            launcher_bytes = _validate_pe_x86_64_file(
+                launcher_src_path, label="kinaiya-desktop.exe"
+            )
+
+        launch = generation / ("launch.cmd" if IS_WINDOWS else "launch")
+        text = _launch_wrapper_text(layout, generation, source)
+        launch.write_bytes(text.encode("utf-8"))
+        if IS_WINDOWS:
+            harden_owner_only(launch)
+        else:
+            launch.chmod(0o700)
+
+        setup_sha256: str | None = None
+        if setup_bytes is not None:
+            gen_setup_dir = generation / "setup"
+            gen_setup_dir.mkdir(exist_ok=True)
+            setup_sha256 = _atomic_write_owner_binary(
+                Path(setup_exe), gen_setup_dir / "kinaiya-setup.exe", setup_bytes
+            )
+            _atomic_write_owner_binary(
+                Path(setup_exe), layout.install / "kinaiya-setup.exe", setup_bytes
+            )
+        if launcher_bytes is not None and launcher_src_path is not None:
+            _atomic_write_owner_binary(
+                launcher_src_path, layout.bin / "kinaiya-desktop.exe", launcher_bytes
+            )
+
+        receipt_payload: dict[str, Any] = {
+            "release": release,
+            "source": str(source.relative_to(generation)).replace("\\", "/"),
+            "inventory": inventory(source),
+            "launch_sha256": hashlib.sha256(launch.read_bytes()).hexdigest(),
+        }
+        if desktop_inventory is not None:
+            receipt_payload["desktop_inventory"] = desktop_inventory
+        if setup_sha256 is not None:
+            receipt_payload["setup_sha256"] = setup_sha256
+
+        atomic_json(generation / "receipt.json", receipt_payload)
         atomic_json(
             layout.install / "layout.json",
             {key: str(value) for key, value in asdict(layout).items()},
         )
-        layout.config.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        ensure_owner_dir(layout.config.parent, inherit_children=IS_WINDOWS)
         atomic_json(
             layout.config.parent / "install-root.json",
             {"install": str(layout.install)},
         )
         layout.bin.mkdir(parents=True, exist_ok=True)
-        wrapper = layout.bin / "kinaiya"
-        wrapper.write_text(wrapper_text, encoding="utf-8", newline="\n")
-        wrapper.chmod(0o700)
-        link = layout.install / (".current-" + uuid.uuid4().hex)
-        link.symlink_to(generation, target_is_directory=True)
-        os.replace(link, layout.install / "current")
+        wrapper = layout.bin / wrapper_name
+        wrapper.write_bytes(wrapper_text.encode("utf-8"))
+        if IS_WINDOWS:
+            harden_owner_only(wrapper)
+        else:
+            wrapper.chmod(0o700)
+        _switch_active_generation(layout, generation)
         switched = True
         pending.unlink()
         return release
@@ -2084,7 +3270,8 @@ def recover(layout, *, busy=ports_busy):
     verify_layout(layout)
     with operation_lock(layout.install / "runtime.lock"):
         verify_layout(layout)
-        if busy():
+        _clear_stale_uninstall_finalize(layout)
+        if _is_mutation_busy(layout, busy):
             raise InstallError("Services are busy; stop them explicitly before recovery")
         pending = layout.install / "pending.json"
         if not pending.exists():
@@ -2100,11 +3287,11 @@ def recover(layout, *, busy=ports_busy):
                 "Unrecognized interrupted operation; preserve metadata for manual recovery"
             )
         generation = layout.install / "generations" / name
-        if generation.is_symlink() or generation.resolve() != generation:
+        if is_reparse_point(generation) or not _same_path(generation.resolve(), generation):
             raise InstallError("Interrupted generation alias is unsafe")
         current_receipt(layout)  # Refuse any dirty or invalid active code.
-        active = layout.install / "current"
-        if os.path.lexists(active) and active.resolve() == generation:
+        active = active_generation_dir(layout)
+        if active is not None and _same_path(active, generation):
             generation_receipt(layout, generation)
             action = "completed_switch"
         else:
@@ -2131,7 +3318,7 @@ def rollback(layout, name, *, busy=ports_busy):
         verify_layout(layout)
         if (layout.install / "pending.json").exists():
             raise InstallError("Resolve interrupted operation before rollback")
-        if busy():
+        if _is_mutation_busy(layout, busy):
             raise InstallError("Services are busy; stop them explicitly before rollback")
         current = current_receipt(layout)
         generation = layout.install / "generations" / name
@@ -2146,9 +3333,19 @@ def rollback(layout, name, *, busy=ports_busy):
         update_plan(None, target["release"])
         pending = layout.install / "pending.json"
         atomic_json(pending, {"generation": name, "phase": "staging"})
-        link = layout.install / (".current-" + uuid.uuid4().hex)
-        link.symlink_to(generation, target_is_directory=True)
-        os.replace(link, layout.install / "current")
+        _switch_active_generation(layout, generation)
+        gen_setup_bin = generation / "setup" / "kinaiya-setup.exe"
+        if os.path.lexists(gen_setup_bin):
+            setup_bytes = _validate_pe_x86_64_file(gen_setup_bin, label="kinaiya-setup.exe")
+            _atomic_write_owner_binary(
+                gen_setup_bin, layout.install / "kinaiya-setup.exe", setup_bytes
+            )
+        gen_launcher_bin = generation / "desktop" / "kinaiya-desktop.exe"
+        if os.path.lexists(gen_launcher_bin):
+            launcher_bytes = _validate_pe_x86_64_file(gen_launcher_bin, label="kinaiya-desktop.exe")
+            _atomic_write_owner_binary(
+                gen_launcher_bin, layout.bin / "kinaiya-desktop.exe", launcher_bytes
+            )
         result = {
             "action": "code_rollback",
             "generation": name,
@@ -2161,29 +3358,168 @@ def rollback(layout, name, *, busy=ports_busy):
         return result
 
 
+def _cleanup_shell_integration(layout: Layout) -> None:
+    if not IS_WINDOWS:
+        return
+    marker = layout.install / "shell-integration.json"
+    if not os.path.lexists(marker):
+        return
+    if is_reparse_point(marker) or not marker.is_file():
+        raise InstallError("Shell integration marker is an unsafe alias")
+    data = read_json(marker)
+    if isinstance(data, dict):
+        shortcuts = data.get("shortcuts")
+        if isinstance(shortcuts, list):
+            for raw_path in shortcuts:
+                if not isinstance(raw_path, str) or not raw_path.strip():
+                    continue
+                lnk = Path(raw_path)
+                if (
+                    lnk.is_absolute()
+                    and lnk.suffix.lower() == ".lnk"
+                    and not is_reparse_point(lnk)
+                    and lnk.is_file()
+                ):
+                    lnk.unlink(missing_ok=True)
+        if data.get("uninstall_registry_key") or data.get("registry_key"):
+            import winreg
+
+            try:
+                winreg.DeleteKey(
+                    winreg.HKEY_CURRENT_USER,
+                    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Kinaiya",
+                )
+            except FileNotFoundError:
+                pass
+    marker.unlink(missing_ok=True)
+
+
+def _path_within_dir(candidate: Path | str, root: Path) -> bool:
+    try:
+        cand_norm = Path(os.path.normcase(os.path.abspath(candidate)))
+        root_norm = Path(os.path.normcase(os.path.abspath(root)))
+        return cand_norm == root_norm or cand_norm.is_relative_to(root_norm)
+    except (OSError, ValueError):
+        return False
+
+
+def _running_inside_dir(root: Path) -> bool:
+    for probe in (sys.executable, sys.prefix):
+        if probe and _path_within_dir(probe, root):
+            return True
+    try:
+        if _path_within_dir(Path.cwd(), root):
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _clear_stale_uninstall_finalize(layout: Layout) -> None:
+    finalize_marker = layout.install / UNINSTALL_FINALIZE_FILENAME
+    if os.path.lexists(finalize_marker) and not is_reparse_point(finalize_marker):
+        finalize_marker.unlink(missing_ok=True)
+
+
+def _windows_uninstall_cleanup(layout: Layout, *, unlink_current_pointer: bool = True) -> None:
+    _cleanup_shell_integration(layout)
+    setup_bin = layout.install / "kinaiya-setup.exe"
+    if os.path.lexists(setup_bin) and not is_reparse_point(setup_bin):
+        try:
+            setup_bin.unlink(missing_ok=True)
+        except PermissionError:
+            if not _is_parent_setup_binary(setup_bin):
+                raise
+            parked = setup_bin.with_name(f".kinaiya-uninstall-{uuid.uuid4().hex}.tmp")
+            os.replace(setup_bin, parked)
+            try:
+                parked.unlink(missing_ok=True)
+            except OSError:
+                pass
+    desktop_bin = layout.bin / "kinaiya-desktop.exe"
+    if os.path.lexists(desktop_bin) and not is_reparse_point(desktop_bin):
+        desktop_bin.unlink(missing_ok=True)
+    _sweep_stale_exe_temps(layout.install)
+    _sweep_stale_exe_temps(layout.bin)
+    if unlink_current_pointer:
+        (layout.install / CURRENT_POINTER_FILENAME).unlink(missing_ok=True)
+
+
 def uninstall(layout, *, delete_data=False, confirmation=None, busy=ports_busy):
     verify_layout(layout)
     if delete_data and confirmation != "DELETE":
         raise InstallError("Data deletion requires a separate --confirm-data-deletion DELETE")
     with operation_lock(layout.install / "runtime.lock"):
         verify_layout(layout)
-        if busy():
+        if _is_mutation_busy(layout, busy):
             raise InstallError("Services are busy; stop them explicitly before uninstall")
         if (layout.install / "pending.json").exists():
             raise InstallError("Resolve interrupted operation before uninstall")
         current_receipt(layout)
-        wrapper = layout.bin / "kinaiya"
-        if wrapper.is_symlink() or (
-            wrapper.exists() and wrapper.read_text() != launcher_text(layout)
+        wrapper = layout.bin / ("kinaiya.cmd" if IS_WINDOWS else "kinaiya")
+        if is_reparse_point(wrapper) or (
+            wrapper.exists() and wrapper.read_bytes() != launcher_text(layout).encode("utf-8")
         ):
             raise InstallError("Preserving unrelated or modified launcher")
-        current = layout.install / "current"
-        if os.path.lexists(current):
-            remove_link(current)
         generations = layout.install / "generations"
+        finalize_marker = layout.install / UNINSTALL_FINALIZE_FILENAME
+        self_in_generations = (
+            IS_WINDOWS and generations.exists() and _running_inside_dir(generations)
+        )
+        if self_in_generations:
+            invoked_cmd = os.environ.get("KINAIYA_CMD", "")
+            invoked_gen = os.environ.get("KINAIYA_GEN", "")
+            active_gen = active_generation_dir(layout)
+            via_launcher = bool(
+                invoked_cmd
+                and invoked_gen
+                and active_gen is not None
+                and _same_path(invoked_cmd, wrapper)
+                and _same_path(invoked_gen, active_gen)
+            )
+            if not via_launcher:
+                raise InstallError(
+                    "Cannot uninstall from inside the active generation runtime directly; "
+                    "run kinaiya.cmd uninstall or kinaiya-setup.exe --uninstall"
+                )
+            os.chdir(layout.install)
+            for entry in list(generations.iterdir()):
+                if _same_path(entry, active_gen):
+                    continue
+                if is_reparse_point(entry):
+                    raise InstallError(f"Refusing to remove reparse point in generations: {entry}")
+                if entry.is_dir():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink(missing_ok=True)
+            _windows_uninstall_cleanup(layout)
+            if delete_data:
+                for directory in (layout.data, layout.cache):
+                    if directory.exists():
+                        shutil.rmtree(directory)
+                layout.config.unlink(missing_ok=True)
+                (layout.config.parent / "install-root.json").unlink(missing_ok=True)
+            result = {
+                "action": "uninstalled",
+                "data_deleted": delete_data,
+                "workspace_deleted": False,
+            }
+            atomic_json(layout.install / "recovery.json", result)
+            atomic_json(
+                finalize_marker,
+                {"schema_version": 1, "generation": active_gen.name},
+            )
+            return result
         if generations.exists():
             shutil.rmtree(generations)
+        if IS_WINDOWS:
+            _windows_uninstall_cleanup(layout)
+        else:
+            current = layout.install / "current"
+            if os.path.lexists(current):
+                remove_link(current)
         wrapper.unlink(missing_ok=True)
+        _clear_stale_uninstall_finalize(layout)
         if delete_data:
             for directory in (layout.data, layout.cache):
                 if directory.exists():

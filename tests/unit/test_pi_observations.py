@@ -1,10 +1,12 @@
 """Protected storage and replay across managed Pi generations."""
 
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
 import pytest
 
+from core.platform.security import ensure_owner_dir, harden_owner_only
 from packages.agent_adapters.pi_sdk import PiEvent, PiEventReplayExpired, PiReply
 from packages.contracts.external_agent import (
     ExternalAgentClaim,
@@ -52,7 +54,7 @@ def original_claim():
 
 @pytest.fixture
 def original_store(tmp_path):
-    (tmp_path / "external-agent").mkdir(mode=0o700)
+    ensure_owner_dir(tmp_path / "external-agent")
     original = PiObservations(tmp_path, TARGET)
     original.start()
     original.prepare(original_claim(), ExternalAgentSource(event_ids=("source",), revision=1))
@@ -128,17 +130,34 @@ def test_replay_eviction_expires_only_the_lost_prefix(original_store, monkeypatc
 
 def test_storage_refuses_aliased_or_wrong_backend_file(tmp_path):
     registry = tmp_path / "external-agent"
-    registry.mkdir(mode=0o700)
+    ensure_owner_dir(registry)
     original = PiObservations(tmp_path, TARGET)
     sentinel = tmp_path / "other.sqlite"
     sentinel.write_bytes(b"other file")
-    sentinel.chmod(0o600)
+    harden_owner_only(sentinel)
     alias = registry / original.filename
-    alias.symlink_to(sentinel)
+    used_junction = False
+    try:
+        alias.symlink_to(sentinel)
+    except OSError as exc:
+        if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
+            raise
+        import _winapi
+
+        real_dir = tmp_path / "real_ext"
+        ensure_owner_dir(real_dir)
+        (real_dir / original.filename).write_bytes(b"other file")
+        registry.rmdir()
+        _winapi.CreateJunction(str(real_dir), str(registry))
+        used_junction = True
     with pytest.raises(PiObservationUnavailable):
         original.start()
     assert sentinel.read_bytes() == b"other file"
-    alias.unlink()
+    if used_junction:
+        registry.rmdir()
+        ensure_owner_dir(registry)
+    else:
+        alias.unlink()
     original.start()
     other = TARGET.model_copy(update={"backend_session_id": "foreign-backend"})
     with pytest.raises(PiObservationUnavailable):
@@ -147,7 +166,7 @@ def test_storage_refuses_aliased_or_wrong_backend_file(tmp_path):
 
 def test_refused_receipts_obey_the_retention_limit(tmp_path, monkeypatch):
     monkeypatch.setattr(pi_observations, "_MAX_RECEIPTS", 1)
-    (tmp_path / "external-agent").mkdir(mode=0o700)
+    ensure_owner_dir(tmp_path / "external-agent")
     observations = PiObservations(tmp_path, TARGET)
     observations.start()
     claim = original_claim()

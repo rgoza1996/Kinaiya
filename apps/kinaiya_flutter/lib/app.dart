@@ -3,13 +3,16 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'audio/speech_audio.dart';
+import 'config/host_bridge.dart';
 import 'config/options_navigation.dart';
 import 'state/app_state.dart';
+import 'state/onboarding_controller.dart';
 import 'presentation/controller.dart';
 import 'ui/agent_chat.dart';
 import 'ui/decisions_view.dart';
 import 'ui/library_workspace.dart';
 import 'ui/character_view.dart';
+import 'ui/onboarding_flow.dart';
 import 'ui/settings_controls.dart';
 import 'ui/options_workspace.dart';
 import 'ui/model_setup.dart';
@@ -28,10 +31,14 @@ class KinaiyaApp extends StatefulWidget {
     required this.state,
     this.audio,
     this.presentation,
+    this.hostBridge,
+    this.onboarding,
   });
   final AppState state;
   final SpeechAudio? audio;
   final PresentationController? presentation;
+  final HostBridge? hostBridge;
+  final OnboardingController? onboarding;
 
   @override
   State<KinaiyaApp> createState() => _KinaiyaAppState();
@@ -40,6 +47,8 @@ class KinaiyaApp extends StatefulWidget {
 class _KinaiyaAppState extends State<KinaiyaApp> {
   late PresentationController _presentation;
   late bool _ownsPresentation;
+  OnboardingController? _onboarding;
+  bool _ownsOnboarding = false;
   Color? _themePrimary, _themeBackground;
   ThemeData? _lightTheme, _darkTheme;
 
@@ -49,10 +58,29 @@ class _KinaiyaAppState extends State<KinaiyaApp> {
     unawaited(_presentation.initialize());
   }
 
+  void _adoptOnboarding() {
+    if (widget.onboarding != null) {
+      _ownsOnboarding = false;
+      _onboarding = widget.onboarding;
+      unawaited(_onboarding!.initialize());
+    } else if (widget.hostBridge != null) {
+      _ownsOnboarding = true;
+      _onboarding = OnboardingController(
+        hostBridge: widget.hostBridge!,
+        state: widget.state,
+      );
+      unawaited(_onboarding!.initialize());
+    } else {
+      _ownsOnboarding = false;
+      _onboarding = null;
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     _adoptPresentation();
+    _adoptOnboarding();
   }
 
   @override
@@ -62,10 +90,17 @@ class _KinaiyaAppState extends State<KinaiyaApp> {
       if (_ownsPresentation) _presentation.dispose();
       _adoptPresentation();
     }
+    if (!identical(oldWidget.onboarding, widget.onboarding) ||
+        !identical(oldWidget.hostBridge, widget.hostBridge) ||
+        !identical(oldWidget.state, widget.state)) {
+      if (_ownsOnboarding) _onboarding?.dispose();
+      _adoptOnboarding();
+    }
   }
 
   @override
   void dispose() {
+    if (_ownsOnboarding) _onboarding?.dispose();
     if (_ownsPresentation) _presentation.dispose();
     super.dispose();
   }
@@ -133,6 +168,7 @@ class _KinaiyaAppState extends State<KinaiyaApp> {
           state: widget.state,
           audio: widget.audio,
           presentation: _presentation,
+          onboarding: _onboarding,
           lightTheme: light,
           darkTheme: dark,
           accent: primary ?? KinaiyaDesign.blue,
@@ -151,6 +187,7 @@ class HomeShell extends StatefulWidget {
     required this.state,
     this.audio,
     required this.presentation,
+    this.onboarding,
     required this.lightTheme,
     required this.darkTheme,
     required this.accent,
@@ -159,6 +196,7 @@ class HomeShell extends StatefulWidget {
   final AppState state;
   final SpeechAudio? audio;
   final PresentationController presentation;
+  final OnboardingController? onboarding;
   final ThemeData lightTheme, darkTheme;
   final Color accent, stageBackground;
   @override
@@ -226,7 +264,7 @@ class _HomeShellState extends State<HomeShell> {
     _converseVisible = widget.presentation.preferences.showConverseView;
     widget.presentation.addListener(_presentationChanged);
     widget.state.addListener(_viewChanged);
-    if (widget.state.localSignInExchange != null) {
+    if (widget.onboarding == null && widget.state.localSignInExchange != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted &&
             widget.state.localSignInState == LocalHostSignInState.idle &&
@@ -438,7 +476,7 @@ class _HomeShellState extends State<HomeShell> {
     final isConverse = page == _ShellPage.converse;
     final isVoice = page == _ShellPage.home || isConverse;
     final destinations = _destinations;
-    return LayoutBuilder(
+    final shell = LayoutBuilder(
       builder: (context, box) {
         final scale = MediaQuery.textScalerOf(context).scale(1);
         final rail = box.maxWidth / scale.clamp(1, 2) >= 900;
@@ -618,6 +656,10 @@ class _HomeShellState extends State<HomeShell> {
                                   ],
                                 );
                                 if (compressedHeader) {
+                                  final availableForActions =
+                                      ((header.maxWidth - (rail ? 0 : 48)) *
+                                              0.75)
+                                          .clamp(0.0, double.infinity);
                                   return Row(
                                     children: [
                                       if (!rail)
@@ -639,7 +681,15 @@ class _HomeShellState extends State<HomeShell> {
                                           ).textTheme.titleMedium,
                                         ),
                                       ),
-                                      actions,
+                                      ConstrainedBox(
+                                        constraints: BoxConstraints(
+                                          maxWidth: availableForActions,
+                                        ),
+                                        child: SingleChildScrollView(
+                                          scrollDirection: Axis.horizontal,
+                                          child: actions,
+                                        ),
+                                      ),
                                     ],
                                   );
                                 }
@@ -849,6 +899,30 @@ class _HomeShellState extends State<HomeShell> {
         );
       },
     );
+    final onboarding = widget.onboarding;
+    if (onboarding == null) return shell;
+    return ListenableBuilder(
+      listenable: onboarding,
+      builder: (context, _) => Stack(
+        fit: StackFit.expand,
+        children: [
+          shell,
+          if (onboarding.showOverlay)
+            Positioned.fill(
+              child: Theme(
+                data: widget.darkTheme,
+                child: OnboardingFlow(
+                  controller: onboarding,
+                  presentation: widget.presentation,
+                  audio: widget.audio,
+                  onOpenOptions: _settings,
+                  onRemoteConnect: _setup,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
   }
 
   Widget _navigationDrawer(_ShellPage page) => Theme(
@@ -923,6 +997,12 @@ class _HomeShellState extends State<HomeShell> {
           converseControls: _converseControls,
           initialPage: _optionsInitial,
           startNewProvider: _startNewProvider,
+          onOpenOnboarding: widget.onboarding == null
+              ? null
+              : () {
+                  _closeOptions();
+                  unawaited(widget.onboarding!.reopenOnboarding());
+                },
           onClose: _closeOptions,
         ),
       );

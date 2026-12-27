@@ -18,6 +18,9 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 
+from core.platform.fs import is_reparse_point, open_nofollow
+from core.platform.security import ensure_owner_dir, harden_owner_only
+
 MANIFEST = json.loads(Path(__file__).with_name("qwen3_manifest.json").read_text())
 ASSET_NAMES = tuple(MANIFEST["assets"].keys())
 RUNTIME = dict(MANIFEST["runtime"])
@@ -26,14 +29,24 @@ _SNAPSHOT_RE = re.compile(r"model-([1-9][0-9]{0,9})\Z")
 
 
 def outside_workspace(path, workspace):
-    path, workspace = Path(path), Path(workspace).resolve()
-    if not path.is_absolute() or any(c in str(path) for c in "\0\r\n"):
-        raise ValueError("Qwen3 inputs require absolute owner paths")
-    for location in (path, path.resolve(strict=True)):
+    path = Path(path)
+    if sys.platform == "win32":
+        from packages.providers.whistle_ipc import resolve_sandbox_path
+
+        ws_resolved = resolve_sandbox_path(workspace, strict=False)
+        if not path.is_absolute() or any(c in str(path) for c in "\0\r\n"):
+            raise ValueError("Qwen3 inputs require absolute owner paths")
+        locations = (path, resolve_sandbox_path(path, strict=True))
+    else:
+        ws_resolved = Path(workspace).resolve()
+        if not path.is_absolute() or any(c in str(path) for c in "\0\r\n"):
+            raise ValueError("Qwen3 inputs require absolute owner paths")
+        locations = (path, path.resolve(strict=True))
+    for location in locations:
         if (
-            location == workspace
-            or location.is_relative_to(workspace)
-            or workspace.is_relative_to(location)
+            location == ws_resolved
+            or location.is_relative_to(ws_resolved)
+            or ws_resolved.is_relative_to(location)
         ):
             raise ValueError("Qwen3 inputs must be outside the Agent workspace")
     return path
@@ -111,7 +124,12 @@ def validate_runtime():
         if package not in roots:
             raise ValueError("Qwen3 runtime core outside pinned packages")
         full = roots[package] / relative[len(package) + 1 :]
-        fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        if sys.platform == "win32":
+            from packages.providers.whistle_ipc import open_sandbox_nofollow
+
+            fd = open_sandbox_nofollow(full, os.O_RDONLY, share_for_replace=True)
+        else:
+            fd = open_nofollow(full, os.O_RDONLY, share_for_replace=True)
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_size != pin["bytes"]:
@@ -141,7 +159,12 @@ def sealed_model(model_dir, workspace, snapshot_dir):
     """
     from packages.providers.qwen3_ipc import snapshot_path as _snapshot_path
 
-    workspace_resolved = Path(workspace).resolve()
+    if sys.platform == "win32":
+        from packages.providers.whistle_ipc import resolve_sandbox_path
+
+        workspace_resolved = resolve_sandbox_path(workspace, strict=False)
+    else:
+        workspace_resolved = Path(workspace).resolve()
     model_dir = outside_workspace(Path(model_dir), workspace_resolved)
     snapshot_dir = Path(snapshot_dir)
     if not snapshot_dir.is_absolute() or any(c in str(snapshot_dir) for c in "\0\r\n"):
@@ -156,6 +179,89 @@ def sealed_model(model_dir, workspace, snapshot_dir):
     if Path(expected) != snapshot_dir:
         raise ValueError("Qwen3 snapshot is not the fixed model-PID path")
     parent = outside_workspace(snapshot_dir.parent, workspace_resolved)
+    if sys.platform == "win32":
+        from packages.providers.whistle_ipc import (
+            current_appcontainer_sid,
+            open_sandbox_nofollow,
+            verify_sandbox_acl,
+        )
+
+        if is_reparse_point(parent) or os.path.lexists(snapshot_dir):
+            raise ValueError("Qwen3 snapshot parent must be owner-private and snapshot new")
+        ac_sid = current_appcontainer_sid()
+        allowed = (ac_sid,) if ac_sid is not None else ()
+        verify_sandbox_acl(parent, is_dir=True, allowed_sids=allowed, label=str(parent))
+        if len(ASSET_NAMES) != 7:
+            raise ValueError("Qwen3 manifest must pin exactly seven model files")
+        pinned_fds: list[tuple[Path, int]] = []
+        if ac_sid is not None:
+            os.mkdir(snapshot_dir)
+            verify_sandbox_acl(
+                snapshot_dir, is_dir=True, allowed_sids=allowed, label=str(snapshot_dir)
+            )
+        else:
+            ensure_owner_dir(snapshot_dir)
+        try:
+            for name in ASSET_NAMES:
+                pin = MANIFEST["assets"][name]
+                src_path = outside_workspace(Path(model_dir) / name, workspace_resolved)
+                if type(pin.get("bytes")) is not int or not isinstance(pin.get("sha256"), str):
+                    raise ValueError("Invalid Qwen3 asset pin")
+                src_fd = open_sandbox_nofollow(src_path, os.O_RDONLY, share_for_replace=True)
+                try:
+                    info = os.fstat(src_fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_size != pin["bytes"]:
+                        raise ValueError("Qwen3 asset size/type mismatch")
+                    dst_path = snapshot_dir / name
+                    dst_fd = open_sandbox_nofollow(
+                        dst_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, share_for_replace=True
+                    )
+                    try:
+                        if ac_sid is not None:
+                            verify_sandbox_acl(
+                                dst_fd,
+                                is_dir=False,
+                                allowed_sids=allowed,
+                                label=str(dst_path),
+                            )
+                        else:
+                            harden_owner_only(dst_fd, is_dir=False)
+                        digest, count = hashlib.sha256(), 0
+                        while chunk := os.read(src_fd, 1024 * 1024):
+                            count += len(chunk)
+                            if count > pin["bytes"]:
+                                raise ValueError("Qwen3 asset changed during validation")
+                            digest.update(chunk)
+                            view = memoryview(chunk)
+                            while view:
+                                view = view[os.write(dst_fd, view) :]
+                        if count != pin["bytes"] or digest.hexdigest() != pin["sha256"]:
+                            raise ValueError("Qwen3 asset digest mismatch")
+                        os.fsync(dst_fd)
+                    finally:
+                        os.close(dst_fd)
+                    pin_fd = open_sandbox_nofollow(dst_path, os.O_RDONLY, share_for_replace=False)
+                    pinned_fds.append((dst_path, pin_fd))
+                finally:
+                    os.close(src_fd)
+            yield Path(snapshot_dir)
+        finally:
+            for _, pfd in pinned_fds:
+                try:
+                    os.close(pfd)
+                except OSError:
+                    pass
+            for dst_path, _ in pinned_fds:
+                try:
+                    dst_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            try:
+                snapshot_dir.rmdir()
+            except OSError:
+                pass
+        return
+
     info = parent.lstat()
     if (
         not stat.S_ISDIR(info.st_mode)

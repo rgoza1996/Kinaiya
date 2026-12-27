@@ -5,12 +5,22 @@ monkeypatched. No real /sys, /proc, GPU, subprocesses, or network access.
 """
 
 import os
+import sys
 from pathlib import Path
 
 import pytest
 
-import packages.resources.gpu as gpu_mod
-from packages.resources.gpu import read_amd_memory, read_amd_process_vram, valid_pci_bus_id
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Linux sysfs/procfs DRM PCI BDF path tests; see test_windows_phase2_resources.py for Windows",
+)
+
+import packages.resources.gpu as gpu_mod  # noqa: E402
+from packages.resources.gpu import (  # noqa: E402
+    read_amd_memory,
+    read_amd_process_vram,
+    valid_pci_bus_id,
+)
 
 BDF = "0000:03:00.0"
 OTHER = "0000:04:00.0"

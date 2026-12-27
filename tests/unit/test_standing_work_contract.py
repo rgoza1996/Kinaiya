@@ -232,6 +232,7 @@ def test_each_existing_disclosure_scope_is_explicit_and_valid(scope):
         (("authorization", "overlap_policy"), "parallel"),
         (("authorization", "inference_authorization"), "free_local_model"),
     ],
+    ids=lambda val: f"str_len_{len(val)}" if isinstance(val, str) and len(val) > 64 else None,
 )
 def test_strict_identity_bounds_and_unimplemented_policy_values_refuse(path, replacement):
     with pytest.raises(ERRORS):

@@ -62,15 +62,28 @@ A first installation cannot detect replay of an otherwise valid old release.
 | `min_updater` | Positive minimum updater-contract generation |
 | `artifacts` | 1–32 unambiguous artifact records |
 
-Each artifact has `name`, `platform`, `architecture`, `url`, `sha256`, and `size`.
+Each artifact has `name`, `platform`, `architecture`, `url`, `sha256`, and `size` (plus optional `role`, such as `"source"`, `"web"`, `"setup"`, or `"desktop"`).
 Names are bounded portable basenames; URLs must be exact HTTPS GitHub download
 URLs under `rgoza1996/Kinaiya`, using the identity's immutable tag and basename.
 Digests are lowercase SHA-256; size is positive and at most 512 MiB. Platforms are
-`linux`, `web`, `android`, `ios`; architectures are `any`, `x86_64`, `aarch64`,
-`arm64`. A target `(platform, architecture)` and basename may appear only once.
+`linux`, `windows`, `web`, `android`, `ios`; architectures are `any`, `x86_64`, `aarch64`,
+`arm64`. A target `(platform, architecture, role)` and basename may appear only once.
 A Linux `any` `*-source.tar.gz` asset is mandatory. Publishing additionally requires
-the matching `web/any` archive. `select_artifact` selects an exact architecture
-before the same platform's `any` asset, or refuses the unsupported platform.
+the matching `web/any` archive and Windows 11 `x86_64` native assets:
+`kinaiya-<tag>-windows-x86_64-setup.exe` (`role="setup"`) and
+`kinaiya-<tag>-windows-x86_64-desktop.zip` (`role="desktop"`). `select_artifact`
+accepts an optional `role` filter and selects an exact architecture before the
+same platform's `any` asset, or refuses the unsupported platform; on Windows,
+`source_artifact` selects `("windows", "x86_64")` `*-source.tar.gz` if present and
+falls back to `("linux", "any")`. `requirements-runtime.lock` and
+`requirements-dev.lock` include verified `win_amd64` and `none-any` wheel SHA-256
+hashes for Python `3.11–3.14` so `pip install --require-hashes --only-binary=:all:`
+works identically on Windows 11.
+
+Note that Windows native executables are currently published without an external
+Authenticode/EV code-signing certificate; consumer trust relies on the official
+GitHub HTTPS/TLS origin, manifest SHA-256 digests, and optional `gh attestation verify`
+GitHub OIDC/Sigstore build-provenance verification.
 
 The initial publisher declares protocol generation 1, state generation 1, updater
 generation 1. These numbers do not assert compatibility with every historical
@@ -129,7 +142,10 @@ python -m scripts.build_release \
   --output dist --channel nightly --version 0.1.0 --build-number 123 \
   --source-sha "$(git rev-parse HEAD)" \
   --web-dir apps/kinaiya_flutter/build/web \
-  --web-source-sha "$(git rev-parse HEAD)"
+  --web-source-sha "$(git rev-parse HEAD)" \
+  --windows-setup-exe path/to/kinaiya-setup.exe \
+  --windows-desktop-zip path/to/windows-desktop.zip \
+  --windows-source-sha "$(git rev-parse HEAD)"
 python -m scripts.build_release --validate dist
 ```
 
@@ -143,6 +159,14 @@ The source archive contains flat repository-relative paths (no enclosing directo
 `release-identity.json`, `release-inventory.json`, the runtime lock, and matching
 prebuilt web files under `apps/kinaiya_flutter/build/web/`. The standalone web archive
 has `index.html`, `main.dart.js`, assets and `release-identity.json` at its root.
+When Windows desktop inputs are provided, `--windows-setup-exe` is verified as a
+non-symlink `x86_64` PE executable (`MZ` + `PE\0\0` + `0x8664` AMD64) and emitted as
+`kinaiya-<tag>-windows-x86_64-setup.exe`, and `--windows-desktop-zip` is repacked
+deterministically (sorted members, fixed DOS timestamp `1980-01-01 00:00:00`,
+Store/Deflate only, zero symlinks/encryption/traversal/case-collisions, requiring
+`kinaiya_flutter.exe`, `kinaiya-desktop.exe`, `flutter_windows.dll`, `data/icudtl.dat`, `data/app.so`,
+`data/flutter_assets/...`, and matching `release-identity.json`) as
+`kinaiya-<tag>-windows-x86_64-desktop.zip`.
 The inventory records included file digests/modes and the exact runtime-lock digest.
 It is a source/dependency-input inventory, **not** a complete SPDX/CycloneDX SBOM or
 proof that optional model/provider assets have all been redistributed/licensed.
@@ -151,7 +175,7 @@ Only committed Git blobs are source inputs, not modified/untracked working files
 Allowed runtime roots are `core`, `services`, `packages`, `harnesses`, plus
 `evaluation/harness` and its package initializer, with `.py`, `.json`, `.txt`, `.patch`
 suffixes. Reviewed root files are `pyproject.toml`, `requirements-runtime.lock`,
-`LICENSE`, `README.md`, `install.sh`. The managed Pi adapter also ships its reviewed
+`LICENSE`, `README.md`, `install.sh`, `install.ps1`. The managed Pi adapter also ships its reviewed
 JavaScript peer at `packages/agent_adapters/pi_peer.mjs`. The release inventory
 records its digest. Hidden/cache files and conventional non-code
 config/credential/secret/token filenames are excluded. Data/workspace directories,
@@ -181,9 +205,15 @@ unsafe `extractall` on later downloaded bytes.
 
 ## Workflow modes and promotion
 
-`.github/workflows/distribution.yml` has a read-only qualification job, an
-unprivileged build job, and a separate protected publishing job. Actions and
-Flutter are commit-pinned; Python and runtime/development dependencies use locks.
+`.github/workflows/distribution.yml` has a read-only qualification job (`prepare`),
+an unprivileged `windows-desktop` job (building `native/windows` `kinaiya-setup.exe`,
+running `kinaiya_setup_tests` + `kinaiya_windows_tests` CTest suites, and building
+the pinned Flutter `3.47.8` Windows desktop client), an unprivileged `build` job
+(consuming `windows-desktop-*`, bundling twice for deterministic comparison, and
+validating `dist`), and a separate protected publishing job (`publish`, attesting and
+uploading all `dist/*` files including the Windows setup and desktop artifacts).
+Actions and Flutter are commit-pinned; Python and runtime/development dependencies
+use locks.
 
 1. **Nonpublishing manual validation (default):** dispatch with `dry_run=true`,
    `channel=nightly`. A feature-branch build is allowed. It builds/tests the real
@@ -270,10 +300,14 @@ implementation was told no repository secrets/environments were configured; stor
 and protected-promotion acceptance therefore remain blocked, not passed. Complete
 these with authorized accounts/credentials and record each platform separately.
 
-Verification traceability: `test_distribution_releases.py` covers selection,
-validation, absent/outage distinction, origin/redirect policy, digest/size and stale
-build refusal; `test_distribution_build.py` covers real Git fixtures, deterministic
-archives, tracked/untracked secret boundaries, resource/path/link refusal and CLI;
-`test_distribution_gate.py` covers exact-source CI and approval/dry-run rules;
-`test_distribution_workflow.py` guards the unprivileged/privileged job boundary and
-draft-first/read-back ordering. None is a substitute for the blocked live gates.
+Verification traceability: `test_distribution_releases.py` and
+`test_windows_desktop_release.py` cover selection, multi-role Windows artifacts,
+validation, absent/outage distinction, origin/redirect policy, PE/ZIP bundling,
+digest/size and stale build refusal; `test_distribution_build.py` covers real Git
+fixtures, deterministic archives, tracked/untracked secret boundaries, resource/path/link
+refusal and CLI; `test_distribution_gate.py` covers exact-source CI and
+approval/dry-run rules; `test_distribution_workflow.py` guards the
+unprivileged/privileged job boundary, `windows-desktop` integration, and
+draft-first/read-back ordering; `test_windows_native_setup.py` and
+`scripts/qualify_windows_install.py` exercise `kinaiya-setup.exe` offline lifecycle
+and `setup_bridge` configuration. None is a substitute for the blocked live gates.

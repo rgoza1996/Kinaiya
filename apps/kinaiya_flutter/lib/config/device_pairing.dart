@@ -309,6 +309,7 @@ class DevicePairing {
       : switch (defaultTargetPlatform) {
           TargetPlatform.android => 'Android device',
           TargetPlatform.iOS => 'iPhone or iPad',
+          TargetPlatform.windows => 'Windows desktop',
           _ => 'Desktop app',
         };
 

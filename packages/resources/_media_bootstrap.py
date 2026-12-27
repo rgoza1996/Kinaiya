@@ -1,15 +1,15 @@
 """Trusted media hold-before-exec helper, without lifecycle authority.
 
 The native owner supplies grant/config/control/read-only source descriptors.
-Only the control and source survive as FD3/FD4 after the exact grant and all
-checks. The parent still owns process, descriptor and publication settlement;
-this helper neither reads media nor qualifies its eventual sandbox target.
+On Linux, only the control and source survive as FD3/FD4 after the exact grant
+and all checks. On Windows, inherited anonymous pipe handles and a read-only
+source handle are passed via ``--win32-handles`` and forwarded via explicit
+``--control-in-handle``, ``--control-out-handle``, ``--source-handle`` flags.
 """
 
 from __future__ import annotations
 
 import ctypes
-import fcntl
 import json
 import os
 import re
@@ -17,6 +17,14 @@ import signal
 import socket
 import stat
 import sys
+
+IS_WINDOWS = sys.platform == "win32"
+if not IS_WINDOWS:
+    import fcntl
+
+    _SEALS = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+else:
+    _SEALS = 0
 
 if __package__:
     from ._bootstrap_protocol import BOOTSTRAP_ENTRY, BOOTSTRAP_ENTRY_FLAG
@@ -28,7 +36,6 @@ _FD = re.compile(r"[1-9][0-9]{0,9}\Z")
 _FD_MAX = (1 << (ctypes.sizeof(ctypes.c_int) * 8 - 1)) - 1
 _NONCE = re.compile(r"[0-9a-f]{32}\Z")
 _CONFIG_KEYS = frozenset({"nonce", "parent_pid", "argv", "cwd", "env"})
-_SEALS = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
 
 
 def _descriptor(value: str) -> int:
@@ -38,6 +45,15 @@ def _descriptor(value: str) -> int:
     if not 2 < fd <= _FD_MAX:
         raise ValueError
     return fd
+
+
+def _handle(value: str) -> int:
+    if _FD.fullmatch(value) is None:
+        raise ValueError
+    handle = int(value)
+    if handle <= 0:
+        raise ValueError
+    return handle
 
 
 def _read_only(fd: int) -> bool:
@@ -58,22 +74,9 @@ def _reject_number(_: str) -> None:
     raise ValueError
 
 
-def _config(fd: int, size: int, nonce: str, parent: int):
-    if os.lseek(fd, 0, os.SEEK_SET) != 0:
-        raise ValueError
-    parts, total = [], 0
-    while total < size:
-        chunk = os.read(fd, min(MAX_CONFIG_BYTES, size - total))
-        if not chunk:
-            raise ValueError
-        total += len(chunk)
-        if total > size or total > MAX_CONFIG_BYTES:
-            raise ValueError
-        parts.append(chunk)
-    if os.read(fd, 1) != b"":
-        raise ValueError
+def _config_from_bytes(raw: bytes, nonce: str, parent: int):
     cfg = json.loads(
-        b"".join(parts).decode("utf-8", "strict"),
+        raw.decode("utf-8", "strict"),
         object_pairs_hook=_pairs,
         parse_constant=_reject_number,
         parse_float=_reject_number,
@@ -88,7 +91,6 @@ def _config(fd: int, size: int, nonce: str, parent: int):
         raise ValueError
     if type(cfg["argv"]) is not list or type(cfg["env"]) is not dict:
         raise ValueError
-    # Validate every scalar before the generic validator can touch a path.
     for value in (cfg["cwd"], *cfg["argv"], *cfg["env"].keys(), *cfg["env"].values()):
         if type(value) is not str:
             raise ValueError
@@ -96,14 +98,29 @@ def _config(fd: int, size: int, nonce: str, parent: int):
     if __package__:
         from ._bootstrap import _valid_cfg
     else:
-        # Absolute script invocation selects this immutable sibling directory;
-        # no caller-provided import path or working-directory insertion.
         from _bootstrap import _valid_cfg
 
     validated = _valid_cfg(cfg, nonce)
     if validated is None:
         raise ValueError
     return validated
+
+
+def _config(fd: int, size: int, nonce: str, parent: int):
+    if os.lseek(fd, 0, os.SEEK_SET) != 0:
+        raise ValueError
+    parts, total = [], 0
+    while total < size:
+        chunk = os.read(fd, min(MAX_CONFIG_BYTES, size - total))
+        if not chunk:
+            raise ValueError
+        total += len(chunk)
+        if total > size or total > MAX_CONFIG_BYTES:
+            raise ValueError
+        parts.append(chunk)
+    if os.read(fd, 1) != b"":
+        raise ValueError
+    return _config_from_bytes(b"".join(parts), nonce, parent)
 
 
 def _control(fd: int) -> None:
@@ -125,8 +142,6 @@ def _enrollment_fd(value: str) -> int:
 
 
 def _validate_enrollment(fd: int) -> None:
-    # The outer bootstrap refusal handler also catches OS/ctypes failures.
-    # Keep these checks before any grant wait or target/config/source read.
     flags = fcntl.fcntl(fd, fcntl.F_GETFL)
     if flags & os.O_ACCMODE != os.O_WRONLY or flags & getattr(os, "O_PATH", 0):
         raise ValueError
@@ -135,7 +150,6 @@ def _validate_enrollment(fd: int) -> None:
     link = os.readlink(f"/proc/self/fd/{fd}")
     if not link.endswith("/cgroup.procs"):
         raise ValueError
-    import ctypes
 
     class _Statfs(ctypes.Structure):
         _fields_ = [("f_type", ctypes.c_long), ("_pad", ctypes.c_char * 512)]
@@ -146,7 +160,119 @@ def _validate_enrollment(fd: int) -> None:
         raise ValueError
 
 
+def _run_win32() -> int:
+    import msvcrt
+    from ctypes import wintypes
+
+    args = sys.argv
+    report_entry = len(args) == 9 and args[-1] == BOOTSTRAP_ENTRY_FLAG
+    if report_entry:
+        args = args[:-1]
+    if len(args) != 8 or args[1] != "--win32-handles":
+        raise ValueError
+    _, _, grant_s, config_s, nonce, ctrl_in_s, ctrl_out_s, source_s = args
+    grant_h, config_h, ctrl_in_h, ctrl_out_h, source_h = (
+        _handle(v) for v in (grant_s, config_s, ctrl_in_s, ctrl_out_s, source_s)
+    )
+    originals = (grant_h, config_h, ctrl_in_h, ctrl_out_h, source_h)
+    if len(set(originals)) != 5 or _NONCE.fullmatch(nonce) is None:
+        raise ValueError
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetFileType.argtypes = [wintypes.HANDLE]
+    k32.GetFileType.restype = wintypes.DWORD
+    for h in (grant_h, config_h, ctrl_in_h, ctrl_out_h):
+        if k32.GetFileType(wintypes.HANDLE(h)) != 3:  # FILE_TYPE_PIPE
+            raise ValueError
+    if k32.GetFileType(wintypes.HANDLE(source_h)) != 1:  # FILE_TYPE_DISK
+        raise ValueError
+
+    class _TAG_INFO(ctypes.Structure):
+        _fields_ = [("FileAttributes", wintypes.DWORD), ("ReparseTag", wintypes.DWORD)]
+
+    k32.GetFileInformationByHandleEx.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    k32.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    tag = _TAG_INFO()
+    if not k32.GetFileInformationByHandleEx(
+        wintypes.HANDLE(source_h), 9, ctypes.byref(tag), ctypes.sizeof(tag)
+    ):
+        raise ValueError
+    if tag.FileAttributes & 0x0410:  # FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY
+        raise ValueError
+
+    parent = os.getppid()
+    grant_fd = msvcrt.open_osfhandle(grant_h, os.O_RDONLY | os.O_BINARY)
+    config_fd = msvcrt.open_osfhandle(config_h, os.O_RDONLY | os.O_BINARY)
+
+    if report_entry and os.write(1, BOOTSTRAP_ENTRY) != len(BOOTSTRAP_ENTRY):
+        raise ValueError
+    grant = os.read(grant_fd, 1)
+    if grant == b"":
+        return 0
+    if grant != b"\x01" or os.read(grant_fd, 1) != b"":
+        raise ValueError
+
+    parts, total = [], 0
+    while True:
+        chunk = os.read(config_fd, 65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_CONFIG_BYTES:
+            raise ValueError
+        parts.append(chunk)
+    argv, cwd, env = _config_from_bytes(b"".join(parts), nonce, parent)
+    if os.getppid() != parent:
+        raise ValueError
+    for fd in (grant_fd, config_fd):
+        os.close(fd)
+
+    final_argv = [
+        *argv,
+        "--control-in-handle",
+        str(ctrl_in_h),
+        "--control-out-handle",
+        str(ctrl_out_h),
+        "--source-handle",
+        str(source_h),
+    ]
+    os.chdir(cwd)
+    if __package__:
+        from ._bootstrap import _exec_win32_inprocess
+    else:
+        from _bootstrap import _exec_win32_inprocess
+    code = _exec_win32_inprocess(final_argv, cwd, env)
+    if code is not None:
+        return code
+
+    from packages.resources._win32_job import (
+        resume_and_close_thread,
+        spawn_suspended_process,
+        wait_process_handle,
+    )
+
+    hp, ht, _, _ = spawn_suspended_process(
+        final_argv,
+        cwd=cwd,
+        env=env,
+        inherit_handles=(ctrl_in_h, ctrl_out_h, source_h),
+    )
+    resume_and_close_thread(ht)
+    while True:
+        rc = wait_process_handle(hp, 50)
+        if rc is not None:
+            k32.CloseHandle(wintypes.HANDLE(hp))
+            return rc
+
+
 def _run() -> int:
+    if IS_WINDOWS:
+        return _run_win32()
     args = sys.argv
     report_entry = len(args) in (7, 9) and args[-1] == BOOTSTRAP_ENTRY_FLAG
     if report_entry:
@@ -173,12 +299,8 @@ def _run() -> int:
             try:
                 os.close(enroll_fd)
             except BaseException:
-                # Preserve the original enrollment failure. Process exit owns
-                # all remaining descriptors; never retry an ambiguous integer.
                 pass
             raise
-        # A successful write still needs positive retirement before grant/exec.
-        # Any close error refuses execution; the possibly reused fd is not retried.
         os.close(enroll_fd)
         _, grant_s, config_s, nonce, control_s, source_s = args[0:6]
         grant_fd, config_fd, control_fd, source_fd = (
@@ -218,15 +340,12 @@ def _run() -> int:
     _control(control_fd)
     argv, cwd, env = _config(config_fd, config_info.st_size, nonce, parent)
 
-    # Check the original parent around arming, including death during grant wait.
     if os.getppid() != parent:
         raise ValueError
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(1, int(signal.SIGKILL), 0, 0, 0) != 0 or os.getppid() != parent:
         raise ValueError
 
-    # Preserve BOTH candidates above the targets before closing any original;
-    # grant/config may occupy3/4, and control/source may themselves be swapped.
     control_tmp = fcntl.fcntl(control_fd, fcntl.F_DUPFD_CLOEXEC, 5)
     source_tmp = fcntl.fcntl(source_fd, fcntl.F_DUPFD_CLOEXEC, 5)
     for fd in originals:
@@ -244,8 +363,6 @@ def main() -> None:
     try:
         code = _run()
     except BaseException:
-        # Even overflow of a ten-digit fd, close ambiguity or partial remap must
-        # refuse quietly. Process exit, not a reused integer retry, closes it.
         code = 2
     os._exit(code)
 

@@ -1,6 +1,5 @@
 """Durable cross-instance owner choice and fail-closed file boundaries."""
 
-import fcntl
 import json
 import os
 import stat
@@ -11,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from core.platform.locking import lock_fd, unlock_fd
+from core.platform.security import ensure_owner_dir, harden_owner_only, verify_owner_only
 from services.converse.intent import ConverseIntent, IntentRecord
 
 MAX_REVISION = (1 << 63) - 1
@@ -18,7 +19,7 @@ MAX_REVISION = (1 << 63) - 1
 
 def write_raw(path, content):
     path.write_bytes(content)
-    path.chmod(0o600)
+    harden_owner_only(path)
 
 
 def test_reopened_instances_share_latest_choice_and_each_request_advances_revision(tmp_path):
@@ -31,7 +32,10 @@ def test_reopened_instances_share_latest_choice_and_each_request_advances_revisi
     assert first.read() == IntentRecord(False, 2)
     assert first.set(False) == IntentRecord(False, 3)
     assert ConverseIntent(path).read() == IntentRecord(False, 3)
-    assert path.stat().st_mode & 0o777 == 0o600
+    if sys.platform == "win32":
+        verify_owner_only(path)
+    else:
+        assert path.stat().st_mode & 0o777 == 0o600
     assert sorted(p.name for p in tmp_path.iterdir()) == ["intent.json", "intent.json.lock"]
 
 
@@ -109,17 +113,31 @@ def test_unsafe_record_or_lock_is_not_opened_or_replaced(tmp_path, leaf, kind):
     target = path if leaf == "record" else tmp_path / "intent.json.lock"
     victim = tmp_path / "victim"
     victim.write_text("unrelated synthetic data")
-    victim.chmod(0o600)
+    harden_owner_only(victim)
     if kind == "permissions":
-        target.chmod(0o644)
+        if sys.platform == "win32":
+            subprocess.run(
+                ["icacls", str(target), "/grant", "Everyone:R"],
+                check=True,
+                capture_output=True,
+            )
+        else:
+            target.chmod(0o644)
     elif kind == "hardlink":
         os.link(target, tmp_path / "alias")
-    else:
+    elif kind == "symlink":
         target.unlink()
-        if kind == "symlink":
+        try:
             target.symlink_to(victim)
-        else:
-            os.mkfifo(target, 0o600)
+        except OSError as exc:
+            if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
+                raise
+            pytest.skip("Windows file symlink requires Developer Mode")
+    else:
+        if sys.platform == "win32":
+            pytest.skip("POSIX FIFO only")
+        target.unlink()
+        os.mkfifo(target, 0o600)
     before = target.lstat()
     with pytest.raises((OSError, ValueError)):
         intent.set(False)
@@ -135,17 +153,24 @@ def test_unsafe_record_or_lock_is_not_opened_or_replaced(tmp_path, leaf, kind):
 
 def test_parent_symlink_or_writable_directory_is_refused(tmp_path):
     real = tmp_path / "real"
-    real.mkdir(mode=0o700)
+    ensure_owner_dir(real)
     link = tmp_path / "link"
-    link.symlink_to(real, target_is_directory=True)
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(real), str(link))
+    else:
+        link.symlink_to(real, target_is_directory=True)
     with pytest.raises(OSError):
         ConverseIntent(link / "intent.json")
-    real.chmod(0o777)
-    with pytest.raises(ValueError):
-        ConverseIntent(real / "intent.json")
-    assert not (real / "intent.json").exists()
+    if sys.platform != "win32":
+        real.chmod(0o777)
+        with pytest.raises(ValueError):
+            ConverseIntent(real / "intent.json")
+        assert not (real / "intent.json").exists()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX st_uid foreign UID check")
 @pytest.mark.parametrize("leaf", ["record", "lock"])
 def test_foreign_uid_is_refused_without_chown(tmp_path, monkeypatch, leaf):
     import services.converse.intent as module
@@ -172,13 +197,16 @@ def test_foreign_uid_is_refused_without_chown(tmp_path, monkeypatch, leaf):
 def test_busy_lock_fails_promptly_and_releases_after_failure(tmp_path):
     path = tmp_path / "intent.json"
     intent = ConverseIntent(path)
-    with (tmp_path / "intent.json.lock").open("rb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with pytest.raises(BlockingIOError):
-            intent.set(False)
-        with pytest.raises(BlockingIOError):
-            ConverseIntent(path)
-        assert intent.read() == IntentRecord(True, 0)
+    with (tmp_path / "intent.json.lock").open("r+b") as lock:
+        lock_fd(lock.fileno(), exclusive=True, nonblocking=True)
+        try:
+            with pytest.raises(BlockingIOError):
+                intent.set(False)
+            with pytest.raises(BlockingIOError):
+                ConverseIntent(path)
+            assert intent.read() == IntentRecord(True, 0)
+        finally:
+            unlock_fd(lock.fileno())
     assert intent.set(False) == IntentRecord(False, 1)
 
 
@@ -309,17 +337,31 @@ def test_cas_mismatch_does_not_bypass_private_record_or_lock_guards(tmp_path, le
     target = path if leaf == "record" else tmp_path / "intent.json.lock"
     victim = tmp_path / "victim"
     victim.write_text("unrelated synthetic data")
-    victim.chmod(0o600)
+    harden_owner_only(victim)
     if kind == "permissions":
-        target.chmod(0o644)
+        if sys.platform == "win32":
+            subprocess.run(
+                ["icacls", str(target), "/grant", "Everyone:R"],
+                check=True,
+                capture_output=True,
+            )
+        else:
+            target.chmod(0o644)
     elif kind == "hardlink":
         os.link(target, tmp_path / "alias")
-    else:
+    elif kind == "symlink":
         target.unlink()
-        if kind == "symlink":
+        try:
             target.symlink_to(victim)
-        else:
-            os.mkfifo(target, 0o600)
+        except OSError as exc:
+            if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
+                raise
+            pytest.skip("Windows file symlink requires Developer Mode")
+    else:
+        if sys.platform == "win32":
+            pytest.skip("POSIX FIFO only")
+        target.unlink()
+        os.mkfifo(target, 0o600)
     before = target.lstat()
     with pytest.raises((OSError, ValueError)) as caught:
         intent.set(False, expected_revision=99)
@@ -333,11 +375,14 @@ def test_cas_comparison_waits_for_the_shared_flock_and_releases_after_conflict(t
     path = tmp_path / "intent.json"
     intent = ConverseIntent(path)
     before = path.read_bytes()
-    with (tmp_path / "intent.json.lock").open("rb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with pytest.raises(BlockingIOError):
-            intent.set(False, expected_revision=99)
-        assert path.read_bytes() == before
+    with (tmp_path / "intent.json.lock").open("r+b") as lock:
+        lock_fd(lock.fileno(), exclusive=True, nonblocking=True)
+        try:
+            with pytest.raises(BlockingIOError):
+                intent.set(False, expected_revision=99)
+            assert path.read_bytes() == before
+        finally:
+            unlock_fd(lock.fileno())
     with pytest.raises(ValueError):
         intent.set(False, expected_revision=99)
     assert intent.set(False, expected_revision=0) == IntentRecord(False, 1)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import hashlib
 import inspect
 import ipaddress
@@ -12,7 +11,7 @@ import math
 import os
 import re
 import stat
-import tempfile
+import sys
 import threading
 import urllib.error
 import urllib.parse
@@ -24,6 +23,22 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+
+from core.platform.fs import (
+    atomic_replace,
+    file_identity,
+    has_reparse_point_ancestor,
+    is_reparse_point,
+    open_nofollow,
+    validate_windows_path,
+)
+from core.platform.locking import lock_fd, unlock_fd
+from core.platform.security import (
+    SecurityBoundaryError,
+    ensure_owner_dir,
+    harden_owner_only,
+    verify_owner_only,
+)
 
 MASKED_API_KEY_DISPLAY = "••••••••••••"
 DEFAULT_CHAT_COMPLETIONS_PATH = "/chat/completions"
@@ -893,11 +908,17 @@ class CustomProvidersEnvStore:
         discovery_timeout_s: float = 5.0,
     ) -> None:
         raw_env = Path(env_path)
+        if sys.platform == "win32":
+            try:
+                validate_windows_path(raw_env, relative=False)
+            except OSError as exc:
+                raise CustomProviderError(f"Unsafe custom provider .env path: {exc}") from exc
         abs_env = Path(os.path.abspath(raw_env))
         if (
-            raw_env.is_symlink()
-            or abs_env.is_symlink()
-            or abs_env.parent.is_symlink()
+            is_reparse_point(raw_env)
+            or is_reparse_point(abs_env)
+            or is_reparse_point(abs_env.parent)
+            or has_reparse_point_ancestor(abs_env.parent)
             or abs_env.parent != abs_env.parent.resolve()
             or (abs_env.exists() and abs_env != abs_env.resolve())
         ):
@@ -906,8 +927,17 @@ class CustomProvidersEnvStore:
         resolved_workspace: Path | None = None
         if workspace is not None:
             raw_ws = Path(workspace)
+            if sys.platform == "win32":
+                try:
+                    validate_windows_path(raw_ws, relative=False)
+                except OSError as exc:
+                    raise CustomProviderError(f"Unsafe workspace path: {exc}") from exc
             abs_ws = Path(os.path.abspath(raw_ws))
-            if raw_ws.is_symlink() or abs_ws != abs_ws.resolve():
+            if (
+                is_reparse_point(raw_ws)
+                or has_reparse_point_ancestor(abs_ws)
+                or abs_ws != abs_ws.resolve()
+            ):
                 raise CustomProviderError("Workspace path must not contain symlinks.")
             if abs_env == abs_ws or abs_env.is_relative_to(abs_ws):
                 raise CustomProviderError(
@@ -945,17 +975,21 @@ class CustomProvidersEnvStore:
             raise CustomProviderError(
                 "Custom provider .env path must be outside the agent workspace."
             )
-        for ancestor in (parent, *parent.parents):
-            if ancestor.is_symlink():
-                raise CustomProviderError(
-                    "Custom provider .env parent directory must not be a symlink."
-                )
+        if has_reparse_point_ancestor(parent):
+            raise CustomProviderError(
+                "Custom provider .env parent directory must not be a symlink."
+            )
         if parent != parent.resolve():
             raise CustomProviderError(
                 "Custom provider .env parent directory must not contain symlinks."
             )
         if create:
-            parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                ensure_owner_dir(parent)
+            except OSError as exc:
+                raise CustomProviderError(
+                    f"Custom provider .env parent directory is unsafe: {exc}"
+                ) from exc
         try:
             st = os.lstat(parent)
         except FileNotFoundError:
@@ -966,7 +1000,7 @@ class CustomProvidersEnvStore:
             ) from exc
         if not stat.S_ISDIR(st.st_mode):
             raise CustomProviderError("Custom provider .env parent path must be a directory.")
-        if st.st_uid != os.getuid():
+        if sys.platform != "win32" and st.st_uid != os.getuid():
             raise CustomProviderError(
                 "Custom provider .env parent directory must be owned by the current user."
             )
@@ -976,35 +1010,52 @@ class CustomProvidersEnvStore:
     def _exclusive_lock(self):
         with self._thread_lock:
             self._verify_parent_dir(create=True)
-            flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+            created = False
             try:
-                fd = os.open(self._lock_path, flags, 0o600)
+                try:
+                    fd = open_nofollow(self._lock_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+                    created = True
+                except FileExistsError:
+                    fd = open_nofollow(self._lock_path, os.O_RDWR, 0o600)
             except OSError as exc:
                 raise CustomProviderError(
                     f"Could not open custom provider lock file: {exc}"
                 ) from exc
             try:
+                if created:
+                    harden_owner_only(fd, is_dir=False)
                 st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                     raise CustomProviderError(
                         "Custom provider lock file must be an owner-only regular file."
                     )
-                if (st.st_mode & 0o077) != 0:
-                    os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                if sys.platform != "win32":
+                    if st.st_uid != os.getuid():
+                        raise CustomProviderError(
+                            "Custom provider lock file must be an owner-only regular file."
+                        )
+                    if (st.st_mode & 0o077) != 0:
+                        harden_owner_only(fd, is_dir=False)
+                else:
+                    try:
+                        verify_owner_only(fd, is_dir=False, label=self._lock_path.name)
+                    except SecurityBoundaryError as exc:
+                        raise CustomProviderError(
+                            f"Custom provider lock file failed ACL check: {exc}"
+                        ) from exc
+                lock_fd(fd, exclusive=True, nonblocking=False)
                 yield
             finally:
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    unlock_fd(fd)
                 except OSError:
                     pass
                 os.close(fd)
 
     def _read_protected_bytes(self, target_path: Path, *, max_bytes: int) -> bytes | None:
         self._verify_parent_dir(create=False)
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
         try:
-            fd = os.open(target_path, flags)
+            fd = open_nofollow(target_path, os.O_RDONLY, share_for_replace=True)
         except FileNotFoundError:
             return None
         except OSError as exc:
@@ -1022,19 +1073,28 @@ class CustomProvidersEnvStore:
                 raise CustomProviderError(
                     f"Custom provider file {target_path.name!r} must not have hard links."
                 )
-            if st.st_uid != os.getuid():
-                raise CustomProviderError(
-                    f"Custom provider file {target_path.name!r} must be owned by the current user."
-                )
-            if (st.st_mode & 0o077) != 0:
-                raise CustomProviderError(
-                    f"Custom provider file {target_path.name!r} must have 0600 permissions."
-                )
+            if sys.platform != "win32":
+                if st.st_uid != os.getuid():
+                    raise CustomProviderError(
+                        f"Custom provider file {target_path.name!r} must be owned by the current user."
+                    )
+                if (st.st_mode & 0o077) != 0:
+                    raise CustomProviderError(
+                        f"Custom provider file {target_path.name!r} must have 0600 permissions."
+                    )
+            else:
+                try:
+                    verify_owner_only(fd, is_dir=False, label=target_path.name)
+                except SecurityBoundaryError as exc:
+                    raise CustomProviderError(
+                        f"Custom provider file {target_path.name!r} must have 0600 permissions: {exc}"
+                    ) from exc
             if st.st_size > max_bytes:
                 raise CustomProviderError(
                     f"Custom provider file {target_path.name!r} exceeds maximum size ({max_bytes} bytes)."
                 )
 
+            opened_id = file_identity(fd)
             chunks: list[bytes] = []
             total = 0
             while True:
@@ -1049,12 +1109,16 @@ class CustomProvidersEnvStore:
                     )
 
             try:
-                actual_st = os.lstat(target_path)
+                check_fd = open_nofollow(target_path, os.O_RDONLY, share_for_replace=True)
+                try:
+                    actual_id = file_identity(check_fd)
+                finally:
+                    os.close(check_fd)
             except OSError as exc:
                 raise CustomProviderError(
                     f"Custom provider file {target_path.name!r} disappeared during read."
                 ) from exc
-            if (actual_st.st_dev, actual_st.st_ino) != (st.st_dev, st.st_ino):
+            if actual_id != opened_id:
                 raise CustomProviderError(
                     f"Custom provider file {target_path.name!r} identity changed during read."
                 )
@@ -1068,23 +1132,14 @@ class CustomProvidersEnvStore:
                 f"Serialized {target_path.name!r} exceeds maximum size ({max_bytes} bytes)."
             )
         parent = self._verify_parent_dir(create=True)
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=f".{target_path.name}.",
-            suffix=".tmp",
-            dir=str(parent),
-        )
-        tmp_path = Path(tmp_name)
+        import uuid
+
+        tmp_path = parent / f".{target_path.name}.{uuid.uuid4().hex}.tmp"
+        fd = open_nofollow(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         fd_closed = False
         try:
-            os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
-            st = os.fstat(fd)
-            if (
-                not stat.S_ISREG(st.st_mode)
-                or st.st_uid != os.getuid()
-                or st.st_nlink != 1
-                or (st.st_mode & 0o077) != 0
-            ):
-                raise CustomProviderError("Temporary custom provider file failed safety check.")
+            harden_owner_only(fd, is_dir=False)
+            verify_owner_only(fd, is_dir=False, label=tmp_path.name)
             view = memoryview(payload)
             written = 0
             while written < len(payload):
@@ -1096,12 +1151,7 @@ class CustomProvidersEnvStore:
             os.close(fd)
             fd_closed = True
 
-            os.replace(tmp_path, target_path)
-            dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
+            atomic_replace(tmp_path, target_path)
         finally:
             if not fd_closed:
                 try:

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from core.platform.fs import is_reparse_point
 from services.distribution.credentials import (
     LocalCredentialsStore,
     apply_masked_key_action,
@@ -445,7 +446,7 @@ class WizardFlowCoordinator:
         env_path = default_providers_env_path(chosen)
         existing_present = (
             LocalCredentialsStore(env_path).has_api_key(self.profile_id)
-            if env_path.exists() and not env_path.is_symlink()
+            if env_path.exists() and not is_reparse_point(env_path)
             else False
         )
         key_action = prompt_masked_api_key(

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -264,9 +265,13 @@ void main() {
     );
     addTearDown(controller.dispose);
     await controller.initialize();
-    expect(controller.persistent, isFalse);
+    if (Platform.isAndroid || Platform.isIOS || Platform.isWindows) {
+      expect(controller.persistent, isTrue);
+    } else {
+      expect(controller.persistent, isFalse);
+      expect(controller.notice, contains('this session'));
+    }
     expect(presentationImportSupported, isFalse);
-    expect(controller.notice, contains('this session'));
     expect(await pickCharacterPackage(), isNull);
     await expectLater(downloadCharacterPackage('{}'), throwsUnsupportedError);
   });

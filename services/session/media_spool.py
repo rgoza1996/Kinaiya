@@ -15,19 +15,28 @@ import os
 import re
 import stat
 import struct
+import sys
 import threading
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
 from functools import wraps
-from pathlib import Path, PosixPath
+from pathlib import Path
 
+from core.platform.fs import (
+    available_disk_bytes,
+    fsync_dir,
+    open_dir_nofollow,
+    open_nofollow,
+    pread_fd,
+    pwrite_fd,
+    scandir_dir,
+    stat_nofollow,
+    unlink_nofollow,
+)
+from core.platform.locking import lock_fd
+from core.platform.security import harden_owner_only, verify_owner_only
 from packages.contracts.media import MediaLimits, media_bytes, media_digest, media_json
-
-try:
-    import fcntl
-except ImportError:  # A host without the original OS-lock seam is unavailable.
-    fcntl = None
 
 _ERROR = "Invalid media spool operation"
 _SAFE = 9_007_199_254_740_991
@@ -147,18 +156,17 @@ def _stamp(info):
 
 
 def _regular(info):
-    if (
-        not stat.S_ISREG(info.st_mode)
-        or info.st_uid != os.geteuid()
-        or stat.S_IMODE(info.st_mode) & 0o077
-        or info.st_nlink != 1
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        _error()
+    if sys.platform != "win32" and (
+        info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077
     ):
         _error()
 
 
 def _write(fd, raw, offset):
     # A short write is uncertain, even if the remaining suffix could be retried.
-    if os.pwrite(fd, raw, offset) != len(raw):
+    if pwrite_fd(fd, raw, offset) != len(raw):
         _error()
 
 
@@ -218,27 +226,22 @@ class MediaSpool:
         self._metadata = self._catalog_size = 0
         self._instance = uuid.uuid4().hex
         try:
-            if type(root) not in (Path, PosixPath) or fcntl is None:
-                _error("bad_packet" if fcntl is not None else "unavailable")
-            if not all(hasattr(os, flag) for flag in ("O_NOFOLLOW", "O_DIRECTORY")):
-                _error()
+            if not isinstance(root, Path):
+                _error("bad_packet")
             policy = media_bytes(limits)
             self._limits = media_json(policy, MediaLimits)
             self._policy_digest = media_digest("Limits", self._limits)
             self._policy_bytes = policy
             self._open_root(root)
             info = os.fstat(self._dir_fd)
-            if (
-                not stat.S_ISDIR(info.st_mode)
-                or info.st_uid != os.geteuid()
-                or stat.S_IMODE(info.st_mode) != 0o700
-            ):
+            if not stat.S_ISDIR(info.st_mode):
                 _error()
+            verify_owner_only(self._dir_fd, is_dir=True, label="media spool root")
             self._directory_identity = _identity(info)
             if self._exists(_LOCK):
                 self._lock_fd = self._open(_LOCK, os.O_RDWR)
             else:
-                with os.scandir(self._dir_fd) as items:
+                with scandir_dir(self._dir_fd) as items:
                     if any(items):
                         _error()
                 try:
@@ -246,9 +249,12 @@ class MediaSpool:
                 except FileExistsError:
                     _error("conflict")
             try:
-                fcntl.flock(self._lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_fd(self._lock_fd, exclusive=True, nonblocking=True)
             except OSError as error:
-                if error.errno in (errno.EACCES, errno.EAGAIN):
+                if isinstance(error, BlockingIOError) or error.errno in (
+                    errno.EACCES,
+                    errno.EAGAIN,
+                ):
                     _error("conflict")
                 raise
             lock = os.fstat(self._lock_fd)
@@ -286,12 +292,20 @@ class MediaSpool:
         # Relative paths are anchored to one original cwd descriptor. Every
         # component is opened beneath the preceding original directory, without
         # realpath normalization or following any symlink. Parent traversal is
-        # rejected; only the final selected private directory must be owner0700.
+        # rejected; only the final selected private directory must be owner-only.
         parts = root.parts
-        if root.anchor not in ("", "/") or ".." in parts:
+        if ".." in parts:
+            _error("bad_packet")
+        if sys.platform != "win32" and root.anchor not in ("", "/"):
             _error("bad_packet")
         if len(parts) > 256 or len(os.fsencode(root)) > 4096:
             _error("bound")
+        if sys.platform == "win32":
+            current = _Directory()
+            self._directory_walk.append(current)
+            current.fd = open_dir_nofollow(root)
+            self._root_directory = current
+            return
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
         current = _Directory()
         self._directory_walk.append(current)
@@ -306,13 +320,18 @@ class MediaSpool:
         self._root_directory = current
 
     def _open(self, name, flags):
-        fd = os.open(
+        created = bool(flags & os.O_CREAT)
+        fd = open_nofollow(
             name,
-            flags | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+            flags,
             0o600,
             dir_fd=self._dir_fd,
+            share_for_replace=True,
         )
         try:
+            if created:
+                harden_owner_only(fd, is_dir=False)
+            verify_owner_only(fd, is_dir=False, label=name)
             _regular(os.fstat(fd))
         except BaseException as error:
             # No retry after an ambiguous close, and no untracked raw descriptor.
@@ -355,7 +374,7 @@ class MediaSpool:
             self._retire(self, "_lock_fd")
 
     def _path_info(self, name, identity=None):
-        info = os.stat(name, dir_fd=self._dir_fd, follow_symlinks=False)
+        info = stat_nofollow(name, dir_fd=self._dir_fd)
         _regular(info)
         if identity is not None and _identity(info) != identity:
             _error()
@@ -363,7 +382,7 @@ class MediaSpool:
 
     def _exists(self, name):
         try:
-            os.stat(name, dir_fd=self._dir_fd, follow_symlinks=False)
+            stat_nofollow(name, dir_fd=self._dir_fd)
             return True
         except FileNotFoundError:
             return False
@@ -372,12 +391,9 @@ class MediaSpool:
         if self._uncertain or self._closed or self._dir_fd is None:
             _error()
         info = os.fstat(self._dir_fd)
-        if (
-            _identity(info) != self._directory_identity
-            or info.st_uid != os.geteuid()
-            or stat.S_IMODE(info.st_mode) != 0o700
-        ):
+        if _identity(info) != self._directory_identity:
             _error()
+        verify_owner_only(self._dir_fd, is_dir=True, label="media spool root")
         for name, attribute, identity in (
             (_LOCK, "_lock_fd", self._lock_identity),
             (_POLICY, "_policy_fd", self._policy_identity),
@@ -397,12 +413,13 @@ class MediaSpool:
     def _available(self, extra_metadata=0, extra_reserved=0, spent=0):
         if self._metadata + extra_metadata > _METADATA_LIMIT:
             _error("capacity")
-        fs = os.fstatvfs(self._dir_fd)
-        if fs.f_bavail * fs.f_frsize < self._remaining + extra_reserved - spent + extra_metadata:
+        if available_disk_bytes(self._dir_fd) < (
+            self._remaining + extra_reserved - spent + extra_metadata
+        ):
             _error("capacity")
 
     def _read_record(self, slot):
-        raw = os.pread(self._catalog_fd, _BLOCK, slot * _BLOCK)
+        raw = pread_fd(self._catalog_fd, _BLOCK, slot * _BLOCK)
         if len(raw) != _BLOCK:
             _error()
         magic, size, digest = _HEADER.unpack(raw[: _HEADER.size])
@@ -514,7 +531,7 @@ class MediaSpool:
                 _error()
             offset = 0
             for index in range(record["chunks"]):
-                raw = os.pread(ledger, _CHUNK.size, index * _CHUNK.size)
+                raw = pread_fd(ledger, _CHUNK.size, index * _CHUNK.size)
                 if len(raw) != _CHUNK.size:
                     _error()
                 number, start, size, expected, checksum = _CHUNK.unpack(raw)
@@ -529,7 +546,7 @@ class MediaSpool:
                 digest = hashlib.sha256()
                 for position in range(0, size, _READ):
                     count = min(_READ, size - position)
-                    body = os.pread(data, count, offset + position)
+                    body = pread_fd(data, count, offset + position)
                     if len(body) != count:
                         _error()
                     digest.update(body)
@@ -567,7 +584,7 @@ class MediaSpool:
             _error()
         if not policy_exists:
             # Creating infrastructure is allowed only inside the selected private root.
-            with os.scandir(self._dir_fd) as items:
+            with scandir_dir(self._dir_fd) as items:
                 if any(item.name != _LOCK for item in items):
                     _error()
             self._available(len(policy))
@@ -576,13 +593,13 @@ class MediaSpool:
             os.fsync(self._policy_fd)
             self._catalog_fd = self._open(_CATALOG, os.O_RDWR | os.O_CREAT | os.O_EXCL)
             os.fsync(self._catalog_fd)
-            os.fsync(self._dir_fd)
+            fsync_dir(self._dir_fd)
         else:
             self._policy_fd = self._open(_POLICY, os.O_RDWR)
             self._catalog_fd = self._open(_CATALOG, os.O_RDWR)
             if (
                 os.fstat(self._policy_fd).st_size != len(policy)
-                or os.pread(self._policy_fd, len(policy) + 1, 0) != policy
+                or pread_fd(self._policy_fd, len(policy) + 1, 0) != policy
             ):
                 _error("conflict")
         self._policy_identity = _identity(os.fstat(self._policy_fd))
@@ -594,7 +611,7 @@ class MediaSpool:
             _error()
         self._metadata = 0
         actual_files = 0
-        with os.scandir(self._dir_fd) as items:
+        with scandir_dir(self._dir_fd) as items:
             for item in items:
                 info = self._path_info(item.name)
                 if item.name in (_LOCK, _POLICY, _CATALOG):
@@ -732,7 +749,7 @@ class MediaSpool:
                 )
                 os.fsync(upload._writer_fd)
                 os.fsync(upload._ledger_fd)
-                os.fsync(self._dir_fd)
+                fsync_dir(self._dir_fd)
                 self._put_record(upload._slot, record)
                 upload._record = record
                 upload._refresh()
@@ -878,7 +895,7 @@ class SpoolUpload:
             self._recent.popitem(last=False)
 
     def _old_progress(self, index):
-        raw = os.pread(self._ledger_fd, _CHUNK.size, index * _CHUNK.size)
+        raw = pread_fd(self._ledger_fd, _CHUNK.size, index * _CHUNK.size)
         if len(raw) != _CHUNK.size:
             _error()
         number, offset, size, digest, checksum = _CHUNK.unpack(raw)
@@ -914,7 +931,7 @@ class SpoolUpload:
                     data_fd = self._writer_fd if self._writer_fd is not None else self._grant_fd
                     for position in range(0, len(body), _READ):
                         expected = body[position : position + _READ]
-                        if os.pread(data_fd, len(expected), offset + position) != expected:
+                        if pread_fd(data_fd, len(expected), offset + position) != expected:
                             self._mark_unknown()
                             _error()
                     self._current()
@@ -971,7 +988,7 @@ class SpoolUpload:
                 digest = hashlib.sha256()
                 for position in range(0, final_bytes, _READ):
                     size = min(_READ, final_bytes - position)
-                    chunk = os.pread(self._writer_fd, size, position)
+                    chunk = pread_fd(self._writer_fd, size, position)
                     if len(chunk) != size:
                         _error()
                     digest.update(chunk)
@@ -988,7 +1005,8 @@ class SpoolUpload:
             try:
                 self._set(state="sealing")
                 os.fsync(self._writer_fd)
-                os.fchmod(self._writer_fd, 0o400)
+                if hasattr(os, "fchmod"):
+                    os.fchmod(self._writer_fd, 0o400)
                 os.fsync(self._writer_fd)
                 self._grant_fd = self._spool._open(self.source_id + ".data", os.O_RDONLY)
                 if _identity(os.fstat(self._grant_fd)) != self._record["data_identity"]:
@@ -1123,8 +1141,8 @@ class SpoolUpload:
             self._spool._storage()
             for suffix, name in ((".data", "data_identity"), (".chunks", "ledger_identity")):
                 self._spool._path_info(self.source_id + suffix, self._record[name])
-                os.unlink(self.source_id + suffix, dir_fd=self._spool._dir_fd)
-            os.fsync(self._spool._dir_fd)
+                unlink_nofollow(self.source_id + suffix, dir_fd=self._spool._dir_fd)
+            fsync_dir(self._spool._dir_fd)
             self._set(state="deleted", pending=None)
             # The durable content-free tombstone precedes every released count.
             self._spool._metadata -= self._record["chunks"] * _CHUNK.size

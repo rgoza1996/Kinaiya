@@ -14,7 +14,6 @@ import os
 import re
 import secrets
 import sqlite3
-import stat
 import threading
 import time
 from contextlib import contextmanager
@@ -313,23 +312,23 @@ class StandingHandoff:
             raise StandingUnavailable
         # A separate connection to the already protected action file isolates
         # helper rollback poisoning from owner Off/inspection/cleanup.
+        from core.platform.fs import file_identity, open_nofollow
+        from core.platform.security import verify_owner_only
+
         path = self.owner.state.path.parent / "resource-actions.sqlite"
-        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = open_nofollow(path, os.O_RDWR, 0o600, share_for_replace=True)
         try:
-            before = os.fstat(fd)
-            if (
-                not stat.S_ISREG(before.st_mode)
-                or before.st_nlink != 1
-                or before.st_mode & 0o077
-                or before.st_uid != os.geteuid()
-            ):
-                raise StandingUnavailable
+            verify_owner_only(fd, is_dir=False, label=str(path))
+            before_id = file_identity(fd)
             self.db = sqlite3.connect(path, timeout=0.5, check_same_thread=False)
             self.db.row_factory = sqlite3.Row
-            after = path.stat(follow_symlinks=False)
-            if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
-                raise StandingUnavailable
-            self.file_identity = before.st_dev, before.st_ino
+            check_fd = open_nofollow(path, os.O_RDONLY, share_for_replace=True)
+            try:
+                if file_identity(check_fd) != before_id:
+                    raise StandingUnavailable
+            finally:
+                os.close(check_fd)
+            self.file_identity = before_id
         finally:
             os.close(fd)
         with self._transaction():

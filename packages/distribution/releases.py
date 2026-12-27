@@ -15,6 +15,7 @@ MAX_ASSET_BYTES = 512 * 1024 * 1024
 MAX_JSON_BYTES = 1024 * 1024
 MAX_PAGES = 5
 VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+ARTIFACT_ROLES = ("source", "web", "setup", "desktop")
 
 
 class ReleaseError(ValueError):
@@ -92,20 +93,32 @@ def validate_manifest(data, *, channel=None):
             "Invalid artifact name",
         )
         platform, arch = artifact.get("platform"), artifact.get("architecture")
-        _require(platform in ("linux", "web", "android", "ios"), "Unsupported artifact platform")
+        _require(
+            platform in ("linux", "windows", "web", "android", "ios"),
+            "Unsupported artifact platform",
+        )
         _require(arch in ("any", "x86_64", "aarch64", "arm64"), "Unsupported architecture")
-        _require(name not in names and (platform, arch) not in targets, "Ambiguous artifacts")
+        role = artifact.get("role")
+        if "role" in artifact:
+            _require(isinstance(role, str) and role in ARTIFACT_ROLES, "Unsupported artifact role")
+        target_key = (platform, arch, role)
+        _require(name not in names and target_key not in targets, "Ambiguous artifacts")
         names.add(name)
-        targets.add((platform, arch))
+        targets.add(target_key)
         digest = artifact.get("sha256")
         _require(
             isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest), "Invalid sha256"
         )
         _integer(artifact.get("size"), "artifact size", MAX_ASSET_BYTES)
         _asset_url(artifact.get("url"), tag, name)
-    _require(("linux", "any") in targets, "Missing required Linux source artifact")
-    source = next(a for a in artifacts if (a["platform"], a["architecture"]) == ("linux", "any"))
-    _require(source["name"].endswith("-source.tar.gz"), "Invalid source artifact format")
+    linux_sources = [
+        a
+        for a in artifacts
+        if (a["platform"], a["architecture"]) == ("linux", "any")
+        and a.get("role") in (None, "source")
+    ]
+    _require(len(linux_sources) == 1, "Missing required Linux source artifact")
+    _require(linux_sources[0]["name"].endswith("-source.tar.gz"), "Invalid source artifact format")
     return data
 
 
@@ -181,18 +194,23 @@ def fetch_release_json(url):
         raise ReleaseError("Malformed release JSON") from exc
 
 
-def select_artifact(manifest, platform, architecture):
+def select_artifact(manifest, platform, architecture, *, role=None):
     """Select an exact architecture or platform's architecture-independent asset."""
     validate_manifest(manifest)
+    if role is not None:
+        _require(isinstance(role, str) and role in ARTIFACT_ROLES, "Unsupported artifact role")
     for arch in (architecture, "any"):
         matches = [
             a
             for a in manifest["artifacts"]
-            if a["platform"] == platform and a["architecture"] == arch
+            if a["platform"] == platform
+            and a["architecture"] == arch
+            and (role is None or a.get("role") == role)
         ]
         if matches:
             return matches[0]
-    raise ReleaseError(f"No release artifact for {platform}/{architecture}", "unsupported_platform")
+    detail = f"{platform}/{architecture}" + (f" role={role}" if role is not None else "")
+    raise ReleaseError(f"No release artifact for {detail}", "unsupported_platform")
 
 
 def verify_artifact(path, artifact):

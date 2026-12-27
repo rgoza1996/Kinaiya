@@ -5,7 +5,7 @@
 Kinaiya pairs a customizable AI character (**Converse**) and an independent, sandboxed work agent (**Agent**) inside one local-first workspace. Talk or type through ideas with Converse, hand coding, research, and file tasks to Agent, and keep conversation and execution side by side—with the local or cloud models you choose.
 
 > **For Hackathon Reviewers — Kinaiya in 30 Seconds:**
-> - **Decoupled Dual-Loop Architecture:** **Converse** owns persona, voice, and live dialogue; **Agent** owns sandboxed tool execution (`bubblewrap` + `seccomp`); **Decisions** classifies and routes between them without speaking as the character or granting tool permissions.
+> - **Decoupled Dual-Loop Architecture:** **Converse** owns persona, voice, and live dialogue; **Agent** owns sandboxed tool execution (Linux `bubblewrap` + `seccomp-bpf`; Windows 11 `AppContainer`/`LPAC` + Job Objects + Process Mitigations + owner-only NTFS ACLs); **Decisions** classifies and routes between them without speaking as the character or granting tool permissions.
 > - **Cryptographic Action & Context Authority:** Model output never creates authorization. Every destructive or external action binds to a one-use `SHA-256(CanonicalJSON(tool, args, revision))` permit, exact native token admission, and typed disclosure scopes (`local-only` by default).
 > - **Independently Usable:** Converse is optional. Agent remains fully operational for coding, repository analysis, and tool work when voice and character services are off.
 
@@ -39,12 +39,12 @@ flowchart TB
         CLI["kinaiya CLI<br/>Install · Setup · Serve · Agent"]
     end
 
-    subgraph Host["Kinaiya Native Linux Host (Authenticated Loopback)"]
+    subgraph Host["Kinaiya Native Host (Authenticated Loopback · Linux & Windows 11)"]
         Converse["Converse (:8762)<br/>Character Persona · Live Speech Windows<br/>STT/TTS Bridges · Curated Memory DAG"]
         Decisions["Decisions (:8763)<br/>2-Axis Live-Window & Finalized Routing<br/>(Never speaks or grants permissions)"]
         Agent["Agent (:8761)<br/>Bounded Task Loop · Harnesses<br/>Skills · MCP · Compute Plugins"]
         Session["Session (:8760)<br/>Monotonic SQLite Journal · Revisions<br/>One-Use Permits · Model & Mode Authority"]
-        Sandbox["Bubblewrap + libseccomp2 Sandbox<br/>Isolated Workspace · Read-Only References"]
+        Sandbox["OS Sandbox (Linux: Bubblewrap + seccomp-bpf;<br/>Win11: AppContainer/LPAC + Job + NTFS ACLs)"]
     end
 
     subgraph Providers["Configurable Inference Providers (Local or Disclosed Cloud)"]
@@ -76,7 +76,7 @@ flowchart TB
 | Component | Default Port | Core Responsibility | Security & Authority Boundary |
 | --- | --- | --- | --- |
 | **Session** | `127.0.0.1:8760` | Persistent SQLite journal, sequence numbers, operating mode (`Off` / `On-Demand`), model/provider catalogs, and permit storage | Single source of truth for transcript ordering, task admission, and revision-bound settings receipts |
-| **Agent** | `127.0.0.1:8761` | Direct chat, repository analysis, file edits, shell commands, harnesses, skills, and MCP tools | Executes shell commands inside `bubblewrap` + `libseccomp2`; requires explicit owner approval for unapproved writes/shell/MCP |
+| **Agent** | `127.0.0.1:8761` | Direct chat, repository analysis, file edits, shell commands, harnesses, skills, and MCP tools | Executes shell commands inside `bubblewrap` + `libseccomp2` (Linux) or `AppContainer`/`LPAC` + Job Objects + Process Mitigations + owner-only NTFS ACLs (Windows 11); requires explicit owner approval for unapproved writes/shell/MCP |
 | **Converse** | `127.0.0.1:8762` | Character persona, voice input/output, live listening windows, interruption handling, and optional selected recall | Optional service; isolated from Agent tool permissions; never fabricates negative task outcomes |
 | **Decisions** | `127.0.0.1:8763` | Classifies finalized turns (`ignore`, `queue`, `steer`, `interrupt`) and two-axis live speech windows | Advisory routing only; cannot speak as the character or authorize tool execution |
 | **Owner Web UI** | `127.0.0.1:8780` | Prebuilt Flutter web interface served by `kinaiya web` | Loopback-confined static asset server; never exposes source directories or raw service tokens |
@@ -98,7 +98,10 @@ flowchart TB
 
 ## Get started
 
-Kinaiya runs on a native Linux host (**Ubuntu 22.04, 24.04, or 26.04**, `x86_64` or `aarch64`, `Python 3.11–3.14`) with a Flutter web interface. Other Linux distributions (such as Debian 12), WSL, macOS, and Windows are not qualified by the candidate installer. Read the [Linux installation and recovery guide](docs/linux-installation.md) for the complete first-use quickstart and recovery paths; **never run the installer as root**.
+Kinaiya supports native **Linux** (**Ubuntu 22.04, 24.04, or 26.04**, `x86_64` or `aarch64`, `Python 3.11–3.14`) and **Windows 11** (`Build >= 22000`, `x86_64`, standard non-elevated user, `Python 3.11–3.14`) with a native desktop client on Windows (`kinaiya_flutter.exe`) and Flutter web interface. Other Linux distributions (such as Debian 12), WSL, Windows 10, and macOS are not qualified by the candidate installers.
+
+- **Linux:** Read the [Linux installation and recovery guide](docs/linux-installation.md) (`sh install.sh` / `scripts/install.sh`); **never run the installer as root**.
+- **Windows 11:** Read the [Windows 11 installation, setup wizard, and recovery guide](docs/windows-installation.md). The canonical Windows 11 installation, Setup Wizard, and Desktop Onboarding flow uses the native executables **`kinaiya-setup.exe`** (`kinaiya-<tag>-windows-x86_64-setup.exe`) and **`kinaiya_flutter.exe`** (installing per-user into `%LOCALAPPDATA%\Kinaiya\{install,data,config,app,cache,bin}` and `%USERPROFILE%\Kinaiya Workspace`), with `install.ps1` and `kinaiya.cmd` preserved as headless automation, CI, and recovery backends. **Never run `kinaiya-setup.exe` or `install.ps1` elevated as Administrator.** PowerShell 7 (`pwsh.exe`) is preferred for runtime shells, with automatic fail-closed fallback to `powershell.exe -NoProfile -NonInteractive`. On Windows 11, execution isolation relies on **AppContainer/LPAC + Job Objects + Process Mitigations + owner-only NTFS ACLs** — Linux `mount-ns` and `seccomp-bpf` are **not** available on Windows.
 
 ### Native Linux quick install (single command)
 
@@ -186,7 +189,7 @@ Need to recover from a missing `bwrap` namespace policy, invalid API key, unreac
 <details>
 <summary><strong>Contributor / local source checkout verification commands</strong></summary>
 
-When working directly in a repository checkout on Ubuntu 22.04/24.04/26.04 (`sh install.sh` or `scripts/install.sh` can also be run locally):
+When working directly in a repository checkout on Ubuntu 22.04/24.04/26.04 (`sh install.sh` or `scripts/install.sh`) or Windows 11 (`powershell -ExecutionPolicy Bypass -File install.ps1`):
 
 ```bash
 ruff check .
@@ -194,7 +197,7 @@ ruff format --check .
 pytest -m 'not live' -q
 ```
 
- Setup and update do not prove provider/model readiness or start work. Optional [Converse setup](docs/converse-setup.md) and the [Flutter web client guide](apps/kinaiya_flutter/README.md) document optional voice/UI development workflows. Windows support is deferred; Android/iOS distribution and native calling remain separate qualification work.
+ Setup and update do not prove provider/model readiness or start work. Optional [Converse setup](docs/converse-setup.md) and the [Flutter web client guide](apps/kinaiya_flutter/README.md) document optional voice/UI development workflows. On Windows 11, the local working tree extends Phase 1–3 (`core/platform/`, AppContainer/LPAC tool execution with `pwsh.exe` / `powershell.exe -NoProfile -NonInteractive` fallback, local resource job objects, and the Windows Flutter runner) with `kinaiya-setup.exe` + `kinaiya_flutter.exe` native setup, wizard, and desktop onboarding (`install.ps1`/`kinaiya.cmd` preserved underneath); Windows Converse audio/browser automation, native Windows TTS/STT, Authenticode signing, and Android/iOS store signing remain separate qualification work.
 </details>
 
 ---
@@ -220,7 +223,7 @@ The planned hackathon demonstration is a focused slice through the larger [Roadm
 | **Agent (`:8761`) & Sandbox** | `bubblewrap` + `libseccomp2` isolation (`x86_64` & `aarch64`), one-use SHA-256 action permits, native submit admission, `Off`/`On-Demand` mode control | Isolated context-selector harnesses, compute-plugin host, local `/skills` and `/mcp` management | General autonomous improvement (12-case screen rejected candidate), full MCP OAuth conformance |
 | **Converse (`:8762`) & Voice** | Retained live-listening windows, audio-clock mouth motion, sleeping/wake scene, complete-prompt context budgeting | GPU Whisper/Kokoro profile, CPU Whistle STT, Supertonic 3 CPU, VibeVoice 0.5B CPU, OpenRouter TTS, GGUF worker | Sustained realtime CPU voice latency, 8 GB combined GPU voice qualification, clean-machine model installer |
 | **Decisions (`:8763`)** | Finalized-message routing (`ignore`/`queue`/`steer`/`interrupt`), two-axis live-window routing, owner trace inspection API | Typed local Laya Jev worker with pinned snapshot verification, synthetic multimodal probes | Promotion of Laya as reference default, calibrated probabilistic routing |
-| **Distribution & Clients** | Native Linux single-command installer/updater/rollback (`Ubuntu 22.04/24.04/26.04`), Flutter web UI, deterministic Android APK & iOS sideload IPA bundlers | Scheduled midnight-Pacific (`America/Los_Angeles`) nightly pipeline, GitHub OIDC build-provenance attestations | Production store signing secrets, physical clean-device mobile & desktop voice qualification |
+| **Distribution & Clients** | Native Linux (`Ubuntu 22.04/24.04/26.04`) `install.sh` single-command installer/updater/rollback, Flutter web UI, deterministic Android APK & iOS sideload IPA bundlers (plus local working-tree Windows 11 `kinaiya-setup.exe` + `kinaiya_flutter.exe` native installer/wizard/onboarding with `install.ps1`/`kinaiya.cmd` backend) | Scheduled midnight-Pacific (`America/Los_Angeles`) nightly pipeline + `windows-latest` CI matrix (`Python 3.11–3.14` + C++/Flutter), GitHub OIDC build-provenance attestations | Production store & Authenticode signing secrets, physical clean-device mobile & desktop voice qualification |
 
 ---
 

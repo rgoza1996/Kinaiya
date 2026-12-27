@@ -5,6 +5,7 @@ import hashlib
 import os
 import secrets
 import stat
+import sys
 import tempfile
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -40,6 +41,8 @@ from packages.resources.processes import WorkerSpec
 from services.resources.coordinator import WhistleAdmissionError
 from services.resources.whistle_stream_owner import WhistleStreamOwner, retain_native
 
+IS_WINDOWS = sys.platform == "win32"
+
 
 class ManagedWhistleConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -56,15 +59,35 @@ class ManagedWhistleConfig(BaseModel):
 class WhistleEndpoint:
     actual_ownership_supported = True
 
-    def __init__(self, directory):
+    def __init__(self, directory, *, appcontainer_sid: bytes | None = None):
         from packages.contracts.operation_ownership import StreamClosures
 
-        self.directory = private_directory(directory)
+        allowed = (appcontainer_sid,) if appcontainer_sid is not None else ()
+        self.directory = private_directory(directory, allowed_sids=allowed)
+        self.appcontainer_sid = appcontainer_sid
         self.ready = None
         self.stream_closes = StreamClosures()
 
     @asynccontextmanager
     async def connection(self, pid):
+        if IS_WINDOWS:
+            from packages.providers.whistle_ipc import (
+                Win32PipeStream,
+                connect_owner_named_pipe,
+                pipe_name_client,
+            )
+
+            pipe_name = pipe_name_client(pid, self.appcontainer_sid, "kinaiya-whistle")
+            handle = await asyncio.to_thread(connect_owner_named_pipe, pipe_name, pid)
+            stream = Win32PipeStream(handle)
+            try:
+                yield stream, stream
+            finally:
+                try:
+                    await self.stream_closes.close(stream)
+                except OSError:
+                    pass
+            return
         reader, writer = await asyncio.open_unix_connection(str(socket_path(self.directory, pid)))
         try:
             peer_pid(writer.get_extra_info("socket"), pid)
@@ -98,7 +121,12 @@ class WhistleEndpoint:
                 or hello["pid"] != pid
                 or not token(hello["incarnation"])
                 or hello["profile"] != PROFILE
-                or hello["isolation"] != "seccomp-network-v1"
+                or hello["isolation"]
+                not in (
+                    {"lpac-network-v1", "seccomp-network-v1"}
+                    if IS_WINDOWS
+                    else {"seccomp-network-v1"}
+                )
                 or hello["weights_sha256"] != MANIFEST["weights"]["sha256"]
                 or hello["library_sha256"] != MANIFEST["library"]["sha256"]
                 or (incarnation is not None and incarnation != hello["incarnation"])
@@ -145,6 +173,9 @@ class WhistleEndpoint:
         current = self.ready
         if current is None or current[:2] != (pid, incarnation):
             return
+        if IS_WINDOWS:
+            self.ready = None
+            return
         path = socket_path(self.directory, pid)
         try:
             info = path.lstat()
@@ -165,6 +196,14 @@ class WhistleEndpoint:
             incarnation, _ = await self.exchange(process.pid, None, "probe")
             if process.returncode is not None:
                 return False
+            if IS_WINDOWS:
+                allowed = (self.appcontainer_sid,) if self.appcontainer_sid is not None else ()
+                private_directory(self.directory, allowed_sids=allowed)
+                previous = self.ready
+                if previous is not None and previous[:2] != (process.pid, incarnation):
+                    self.forget(*previous[:2])
+                self.ready = (process.pid, incarnation, 0, 0)
+                return True
             info = socket_path(self.directory, process.pid).lstat()
             previous = self.ready
             if previous is not None and previous[:2] != (process.pid, incarnation):
@@ -222,6 +261,16 @@ class WhistleEndpoint:
 
     def close(self):
         # Only called after manager.close confirmed all process/group releases.
+        if IS_WINDOWS:
+            import shutil
+
+            for path in list(self.directory.iterdir()):
+                if path.name.startswith("kinaiya-asset-") and path.is_dir():
+                    shutil.rmtree(path, ignore_errors=False)
+                else:
+                    raise ValueError("Unexpected Whistle IPC directory entry")
+            self.directory.rmdir()
+            return
         for path in self.directory.iterdir():
             info = path.lstat()
             if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
@@ -233,10 +282,29 @@ class WhistleEndpoint:
 def whistle_worker(settings, root, workspace):
     outside_workspace(settings.python, workspace)
     validate_assets(settings.weights, settings.library, workspace)
-    directory = Path(tempfile.mkdtemp(prefix="kinaiya-whistle-", dir="/tmp"))
+    if IS_WINDOWS:
+        from core.platform import win32_sandbox as ws
+        from core.platform.security import current_user_sid, ensure_owner_dir
+
+        directory = Path(tempfile.mkdtemp(prefix="kinaiya-whistle-"))
+        ensure_owner_dir(directory)
+        ws._grant_sid_access(
+            directory,
+            current_user_sid(),
+            0x001F01FF,
+            is_dir=True,
+            inherit=True,
+            fail_if_unwritable=True,
+        )
+        profile_name = f"Kinaiya.PureSandbox.{ws.layout_id_for(root)}"
+        ac_sid = ws._ensure_profile(profile_name, "Kinaiya Whistle LPAC")
+    else:
+        directory = Path(tempfile.mkdtemp(prefix="kinaiya-whistle-", dir="/tmp"))
+        profile_name = None
+        ac_sid = None
     try:
         outside_workspace(directory, workspace)
-        endpoint = WhistleEndpoint(directory)
+        endpoint = WhistleEndpoint(directory, appcontainer_sid=ac_sid)
         spec = WorkerSpec(
             id="whistle",
             argv=(
@@ -259,6 +327,17 @@ def whistle_worker(settings, root, workspace):
             cwd=root,
             env={"PYTHONPATH": str(root), "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1"},
             startup_timeout_s=settings.startup_timeout_s,
+            sandbox_profile=profile_name,
+            sandbox_ro_dirs=(
+                (Path(root), Path(settings.weights).parent, Path(settings.library).parent)
+                if IS_WINDOWS
+                else ()
+            ),
+            sandbox_rw_dirs=(directory,) if IS_WINDOWS else (),
+            sandbox_ro_files=(
+                (Path(settings.weights), Path(settings.library)) if IS_WINDOWS else ()
+            ),
+            sandbox_memory_bytes=settings.memory_bytes if IS_WINDOWS else None,
         )
         return spec, endpoint
     except BaseException:

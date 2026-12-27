@@ -1,13 +1,21 @@
 """Synthetic kernel observations; no native executables or device handles are opened."""
 
-import fcntl
 import hashlib
 import os
 import stat
 import struct
+import sys
 from types import SimpleNamespace
 
 import pytest
+
+if sys.platform == "win32":
+    pytest.skip(
+        "Linux procfs/pidfd/SO_PEERCRED unit mocks; see test_windows_phase2_resources.py for Windows",
+        allow_module_level=True,
+    )
+
+import fcntl
 
 from packages.resources.processes import WorkerIdentity
 from services.resources import gguf_peer as peer

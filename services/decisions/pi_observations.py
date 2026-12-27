@@ -4,12 +4,16 @@ import os
 import secrets
 import sqlite3
 import stat
+import sys
 import threading
 from contextlib import closing, contextmanager
 from pathlib import Path
 
 from pydantic import TypeAdapter
 
+from core.platform.fs import file_identity, open_dir_nofollow, open_nofollow
+from core.platform.security import harden_owner_only, verify_owner_only
+from core.platform.storage import harden_sqlite_siblings
 from packages.agent_adapters.pi_sdk import MAX_FRAME_BYTES, PiEventReplayExpired, PiReply
 from packages.contracts.external_agent import (
     MAX_CURSOR,
@@ -25,7 +29,18 @@ from packages.contracts.external_agent import (
     ExternalAgentTask,
     ExternalAgentToolEvent,
 )
-from services.decisions.pi_process import PiLaunchUnavailable, _open_path, _require_owner_private
+
+if sys.platform != "win32":
+    from services.decisions.pi_process import (
+        PiLaunchUnavailable,
+        _open_path,
+        _require_owner_private,
+    )
+else:
+
+    class PiLaunchUnavailable(ValueError):
+        pass
+
 
 _MAX_EVENTS = 512
 _MAX_BYTES = 8 * MAX_FRAME_BYTES
@@ -59,26 +74,72 @@ class PiObservations:
             # One local observation transaction at a time prevents the pipe
             # reader's burst of writes from starving a snapshot in rollback mode.
             with _DATABASE_ACCESS:
-                parent = _open_path(self.directory, directory=True)
-                try:
-                    _require_owner_private(parent, directory=True)
-                    identity = self._file_identity(parent, create=create)
-                    mode = "rw" if write else "ro"
-                    uri = f"file:/proc/self/fd/{parent}/{self.filename}?mode={mode}"
-                    with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as database:
-                        if self._file_identity(parent) != identity:
-                            raise PiObservationUnavailable
-                        database.execute("PRAGMA trusted_schema=OFF")
+                if sys.platform == "win32":
+                    parent = open_dir_nofollow(self.directory)
+                    try:
+                        verify_owner_only(parent, is_dir=True, label=str(self.directory))
+                        target = self.directory / self.filename
+                        identity = self._file_identity_win32(target, create=create)
                         if write:
-                            database.execute("PRAGMA synchronous=FULL")
-                            database.execute("PRAGMA secure_delete=ON")
-                        with database:
-                            database.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-                            yield database
-                finally:
-                    os.close(parent)
+                            conn_ctx = closing(sqlite3.connect(str(target), timeout=0.5))
+                        else:
+                            conn_ctx = closing(
+                                sqlite3.connect(f"{target.as_uri()}?mode=ro", uri=True, timeout=0.5)
+                            )
+                        with conn_ctx as database:
+                            if self._file_identity_win32(target) != identity:
+                                raise PiObservationUnavailable
+                            database.execute("PRAGMA trusted_schema=OFF")
+                            if write:
+                                database.execute("PRAGMA synchronous=FULL")
+                                database.execute("PRAGMA secure_delete=ON")
+                            with database:
+                                database.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                                yield database
+                            if write:
+                                harden_sqlite_siblings(target)
+                    finally:
+                        os.close(parent)
+                else:
+                    parent = _open_path(self.directory, directory=True)
+                    try:
+                        _require_owner_private(parent, directory=True)
+                        identity = self._file_identity(parent, create=create)
+                        mode = "rw" if write else "ro"
+                        uri = f"file:/proc/self/fd/{parent}/{self.filename}?mode={mode}"
+                        with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as database:
+                            if self._file_identity(parent) != identity:
+                                raise PiObservationUnavailable
+                            database.execute("PRAGMA trusted_schema=OFF")
+                            if write:
+                                database.execute("PRAGMA synchronous=FULL")
+                                database.execute("PRAGMA secure_delete=ON")
+                            with database:
+                                database.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                                yield database
+                    finally:
+                        os.close(parent)
         except (OSError, sqlite3.Error, PiLaunchUnavailable) as error:
             raise PiObservationUnavailable from error
+
+    def _file_identity_win32(self, target: Path, *, create: bool = False):
+        created = False
+        try:
+            fd = open_nofollow(target, os.O_RDONLY, 0o600, share_for_replace=True)
+        except FileNotFoundError:
+            if not create:
+                raise
+            fd = open_nofollow(
+                target, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, share_for_replace=True
+            )
+            created = True
+        try:
+            if created:
+                harden_owner_only(fd, is_dir=False)
+            verify_owner_only(fd, is_dir=False, label=str(target))
+            return file_identity(fd)
+        finally:
+            os.close(fd)
 
     def _file_identity(self, parent, *, create=False):
         # Closing an independently opened database fd can clear SQLite's POSIX

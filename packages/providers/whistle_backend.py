@@ -15,6 +15,7 @@ import array
 import ctypes
 import os
 import struct
+import sys
 
 from packages.providers.whistle_assets import MANIFEST, sealed_asset
 from packages.providers.whistle_audio import decode_wav
@@ -43,11 +44,19 @@ def transcript(raw):
     return result["text"]
 
 
+def _win32_final_path_for_fd(fd: int, *, expected_drive: str | None = None):
+    from packages.providers.whistle_ipc import final_path_for_fd
+
+    return final_path_for_fd(fd, expected_drive=expected_drive)
+
+
 class WhistleEngine:
-    def __init__(self, weights, library, workspace, *, enable_streaming=False):
+    def __init__(self, weights, library, workspace, *, enable_streaming=False, stage_root=None):
         if type(enable_streaming) is not bool:
             raise TypeError("Whistle enable_streaming requires a literal bool")
-        import resource
+        resource_mod = None
+        if sys.platform != "win32":
+            import resource as resource_mod
 
         self._stream_enabled = enable_streaming
         self._stream_active = False
@@ -55,15 +64,23 @@ class WhistleEngine:
         self._received_samples = 0
         self._committed_text = ""
         self._stream_started = False
+        asset_kw = {"stage_root": stage_root} if stage_root is not None else {}
         with (
-            sealed_asset(weights, MANIFEST["weights"], workspace) as weight_fd,
-            sealed_asset(library, MANIFEST["library"], workspace) as library_fd,
+            sealed_asset(weights, MANIFEST["weights"], workspace, **asset_kw) as weight_fd,
+            sealed_asset(library, MANIFEST["library"], workspace, **asset_kw) as library_fd,
         ):
-            # File-size limits cover memfd writes too. Prepare the exact sealed
-            # inputs first, then prohibit growth before any native constructor
-            # or needle_load can execute. Failure closes both inputs/refuses load.
-            resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
-            lib = ctypes.CDLL(f"/proc/self/fd/{library_fd}")
+            if sys.platform == "win32":
+                expected_drive = os.path.splitdrive(os.path.abspath(str(stage_root or library)))[0]
+                library_path = _win32_final_path_for_fd(
+                    library_fd, expected_drive=expected_drive or None
+                )
+                lib = ctypes.WinDLL(str(library_path))
+            else:
+                # File-size limits cover memfd writes too. Prepare the exact sealed
+                # inputs first, then prohibit growth before any native constructor
+                # or needle_load can execute. Failure closes both inputs/refuses load.
+                resource_mod.setrlimit(resource_mod.RLIMIT_FSIZE, (0, 0))
+                lib = ctypes.CDLL(f"/proc/self/fd/{library_fd}")
             lib.needle_load.argtypes = [ctypes.c_char_p, ctypes.c_uint64]
             lib.needle_load.restype = ctypes.c_int
             lib.needle_transcribe.argtypes = [

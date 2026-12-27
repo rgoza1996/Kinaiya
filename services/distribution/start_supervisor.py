@@ -18,10 +18,19 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from core.platform.fs import is_reparse_point
+from core.platform.process import (
+    SupervisorJob,
+    is_pid_alive,
+    popen_creation_flags,
+    send_ctrl_break_or_sigint,
+)
+from core.platform.security import ensure_owner_dir
 from services.common.topology import SubsystemTopology
 from services.distribution.installation import (
     InstallError,
     Layout,
+    active_generation_dir,
     atomic_json,
     read_json,
 )
@@ -137,15 +146,7 @@ def _probe_health(
 def _pid_alive(pid: Any) -> bool:
     if type(pid) is not int or pid <= 0:
         return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
+    return is_pid_alive(pid)
 
 
 def _inspect_running_state(layout: Layout, ports: Mapping[str, int]) -> dict[str, Any] | None:
@@ -153,7 +154,7 @@ def _inspect_running_state(layout: Layout, ports: Mapping[str, int]) -> dict[str
     state_path = layout.data / RUNNING_STATE_FILENAME
     if not os.path.lexists(state_path):
         return None
-    if state_path.is_symlink():
+    if is_reparse_point(state_path):
         raise InstallError("Running state file cannot be a symlink")
     try:
         state = read_json(state_path)
@@ -231,8 +232,16 @@ def build_start_commands(
 ) -> dict[str, list[str]]:
     """Build credential-free child command lines for the local host and web server."""
     _validate_port(web_port, "web")
-    if (layout.bin / "kinaiya").is_file() and (layout.install / "current/launch").is_file():
-        prefix = [str(layout.bin / "kinaiya")]
+    is_win = sys.platform == "win32"
+    launcher_name = "kinaiya.cmd" if is_win else "kinaiya"
+    launch_name = "launch.cmd" if is_win else "launch"
+    active_gen = active_generation_dir(layout)
+    if (
+        (layout.bin / launcher_name).is_file()
+        and active_gen is not None
+        and (active_gen / launch_name).is_file()
+    ):
+        prefix = [str(layout.bin / launcher_name)]
     else:
         prefix = [
             sys.executable,
@@ -269,12 +278,16 @@ def _assert_no_secrets_in_commands(
                 raise InstallError(f"Refusing secret material in '{name}' command arguments")
 
 
-def _stop_owned_children(owned_children: Mapping[str, Any]) -> None:
+def _stop_owned_children(
+    owned_children: Mapping[str, Any], *, job: SupervisorJob | None = None
+) -> None:
     """Cleanly stop only child processes spawned by this supervisor."""
     for child in owned_children.values():
         try:
             if child.poll() is None:
-                if hasattr(child, "send_signal"):
+                if isinstance(child, subprocess.Popen):
+                    send_ctrl_break_or_sigint(child)
+                elif hasattr(child, "send_signal"):
                     child.send_signal(signal.SIGINT)
                 elif hasattr(child, "terminate"):
                     child.terminate()
@@ -296,6 +309,8 @@ def _stop_owned_children(owned_children: Mapping[str, Any]) -> None:
                         child.kill()
                 except Exception:
                     pass
+    if job is not None:
+        job.terminate(1)
 
 
 def _emit_status(stream: Any, payload: Mapping[str, Any], *, json_output: bool) -> None:
@@ -340,7 +355,7 @@ def start_local(
 
     if not os.path.lexists(layout.config):
         raise InstallError(f"Missing configuration at {layout.config}. Run 'kinaiya setup' first.")
-    if layout.config.is_symlink():
+    if is_reparse_point(layout.config):
         raise InstallError("Configuration file cannot be a symlink")
 
     config = read_json(layout.config)
@@ -395,10 +410,11 @@ def start_local(
     )
     _assert_no_secrets_in_commands(spawn_commands, config)
 
-    layout.data.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ensure_owner_dir(layout.data, inherit_children=(sys.platform == "win32"))
     state_path = layout.data / RUNNING_STATE_FILENAME
     owned_children: dict[str, Any] = {}
     wrote_state = False
+    job = SupervisorJob()
 
     in_main_thread = threading.current_thread() is threading.main_thread()
     previous_sigint = None
@@ -415,7 +431,12 @@ def start_local(
 
     try:
         for name, argv in spawn_commands.items():
-            owned_children[name] = popen(list(argv))
+            if popen is subprocess.Popen and sys.platform == "win32":
+                proc = popen(list(argv), creationflags=popen_creation_flags(new_group=True))
+                job.assign(proc)
+                owned_children[name] = proc
+            else:
+                owned_children[name] = popen(list(argv))
 
         started_at = clock_fn()
         ready_services: set[str] = set()
@@ -515,4 +536,5 @@ def start_local(
                 signal.signal(signal.SIGTERM, previous_sigterm)
         if wrote_state:
             state_path.unlink(missing_ok=True)
-        _stop_owned_children(owned_children)
+        _stop_owned_children(owned_children, job=job)
+        job.close()

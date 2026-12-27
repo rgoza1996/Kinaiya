@@ -11,13 +11,13 @@ import copy
 import hashlib
 import json
 import math
-import os
 import re
 import secrets
 import sqlite3
-import stat
 import threading
 from pathlib import Path
+
+from core.platform.storage import harden_sqlite_siblings, open_protected_sqlite
 
 MAX_VIDEO_BYTES = 32 * 1024 * 1024
 MAX_ASSETS = 16
@@ -83,33 +83,24 @@ class NativeMediaAssets:
 
     def __init__(self, path):
         path = Path(path)
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if path.absolute() != path.resolve() or path.parent.is_symlink():
-            _refuse()
-        parent = path.parent.stat()
-        if parent.st_uid != os.getuid() or stat.S_IMODE(parent.st_mode) != 0o700:
-            _refuse()
-        descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
-            info = os.fstat(descriptor)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.getuid()
-                or stat.S_IMODE(info.st_mode) != 0o600
-                or info.st_nlink != 1
-            ):
-                _refuse()
-        finally:
-            os.close(descriptor)
+            self._db = open_protected_sqlite(
+                path,
+                None,
+                isolation_level=None,
+                check_same_thread=False,
+            )
+        except (OSError, ValueError, sqlite3.Error):
+            _refuse()
         self._lock = threading.RLock()
         self._closed = False
-        self._db = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA synchronous=FULL")
         self._db.execute("""CREATE TABLE IF NOT EXISTS media_assets(
             asset_id TEXT PRIMARY KEY, request_sha256 TEXT UNIQUE NOT NULL,
             receipt_json TEXT NOT NULL, source BLOB NOT NULL, highlighted BLOB NOT NULL)""")
+        harden_sqlite_siblings(path)
 
     def _open(self):
         if self._closed:

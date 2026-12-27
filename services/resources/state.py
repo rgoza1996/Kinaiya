@@ -3,11 +3,20 @@
 import json
 import os
 import secrets
-import stat
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from core.platform.fs import (
+    atomic_replace,
+    fsync_dir,
+    open_dir_nofollow,
+    open_nofollow,
+    unlink_nofollow,
+)
+from core.platform.locking import lock_fd, unlock_fd
+from core.platform.security import ensure_owner_dir, harden_owner_only, verify_owner_only
 
 PROFILES = ("conversation_priority", "local_work_priority", "local_only", "configured_hybrid")
 
@@ -41,15 +50,13 @@ class ResourceRecord(BaseModel):
 
 def read_record(path: Path, default: ResourceRecord | None = None) -> ResourceRecord:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        fd = open_nofollow(path, os.O_RDONLY, share_for_replace=True)
     except FileNotFoundError:
         if default is None:
             raise
         return default.model_copy(deep=True)
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_mode & 0o077:
-            raise ValueError("Resource policy must be an owner-only regular file")
+        verify_owner_only(fd, is_dir=False, label="Resource policy")
         raw = os.read(fd, 16385)
         if len(raw) > 16384:
             raise ValueError("Resource policy exceeds its bound")
@@ -60,24 +67,30 @@ def read_record(path: Path, default: ResourceRecord | None = None) -> ResourceRe
 
 class ResourceState:
     def __init__(self, path: Path, *, profile="conversation_priority"):
-        import fcntl
-
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self._dir = os.open(
-            self.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-        )
+        ensure_owner_dir(self.path.parent)
+        self._dir = open_dir_nofollow(self.path.parent)
         try:
-            self._lock = os.open(
-                "resources.lock",
-                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-                0o600,
-                dir_fd=self._dir,
-            )
-            st = os.fstat(self._lock)
-            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-                raise ValueError("Resource controller lock is unsafe")
-            fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            created_lock = False
+            try:
+                self._lock = open_nofollow(
+                    "resources.lock",
+                    os.O_RDWR | os.O_CREAT | os.O_EXCL,
+                    0o600,
+                    dir_fd=self._dir,
+                )
+                created_lock = True
+            except FileExistsError:
+                self._lock = open_nofollow(
+                    "resources.lock",
+                    os.O_RDWR,
+                    0o600,
+                    dir_fd=self._dir,
+                )
+            if created_lock:
+                harden_owner_only(self._lock, is_dir=False)
+            verify_owner_only(self._lock, is_dir=False, label="Resource controller lock")
+            lock_fd(self._lock, exclusive=True, nonblocking=True)
             self.record = read_record(self.path, ResourceRecord(profile=profile))
         except BaseException:
             self.close()
@@ -89,28 +102,35 @@ class ResourceState:
         )
         payload = candidate.model_dump_json().encode()
         name = ".resources-" + secrets.token_hex(16)
-        fd = os.open(
+        fd = open_nofollow(
             name,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
             0o600,
             dir_fd=self._dir,
         )
         try:
+            harden_owner_only(fd, is_dir=False)
             with os.fdopen(fd, "wb") as stream:
                 stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(name, self.path.name, src_dir_fd=self._dir, dst_dir_fd=self._dir)
-            os.fsync(self._dir)
+            atomic_replace(name, self.path.name, src_dir_fd=self._dir, dst_dir_fd=self._dir)
+            fsync_dir(self._dir)
             self.record = candidate
         finally:
             try:
-                os.unlink(name, dir_fd=self._dir)
+                unlink_nofollow(name, dir_fd=self._dir)
             except FileNotFoundError:
                 pass
         return candidate
 
     def close(self):
+        lock_fd_val = getattr(self, "_lock", None)
+        if lock_fd_val is not None:
+            try:
+                unlock_fd(lock_fd_val)
+            except OSError:
+                pass
         for name in ("_lock", "_dir"):
             fd = getattr(self, name, None)
             if fd is not None:

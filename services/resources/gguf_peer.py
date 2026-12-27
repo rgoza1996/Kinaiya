@@ -1,26 +1,33 @@
 """Observer-only native identity and nested-process release evidence.
 
-Only WorkerManager signals processes. These separately retained pidfds prove
-that the originally observed namespace init and native peer were extinguished;
-an empty outer process group alone does not establish that fact.
+Only WorkerManager signals processes. These separately retained pidfds (or
+Win32 hProcess handles) prove that the originally observed native peer was
+extinguished; an empty outer process group alone does not establish that fact.
 """
 
 import asyncio
-import fcntl
 import hashlib
 import os
 import socket
 import stat
 import struct
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from packages.resources.processes import _adopt_member, _pidfd_pid, _proc_stat_full
 
+IS_WINDOWS = sys.platform == "win32"
+if not IS_WINDOWS:
+    import fcntl
+
+    _SEALS = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
+else:
+    _SEALS = 0
+
 MAX_OBSERVERS = 16
 MAX_ANCESTORS = 8
 MAX_EXECUTABLE_BYTES = 64 * 1024**2
-_SEALS = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
 
 
 def _need(value, message):
@@ -97,6 +104,32 @@ class NativeLease:
     released: bool = False
 
     def leader_current(self):
+        if IS_WINDOWS:
+            from packages.resources._win32_job import open_process_handle, verify_process_handle
+
+            if self.outer_pid not in self.handles:
+                h = open_process_handle(self.outer_pid)
+                if not h:
+                    return False
+                if (
+                    verify_process_handle(
+                        h, expected_pid=self.outer_pid, expected_creation_time=self.start_time
+                    )
+                    is None
+                ):
+                    from packages.resources._win32_job import close_handle
+
+                    close_handle(h)
+                    return False
+                self.handles[self.outer_pid] = h
+            return (
+                verify_process_handle(
+                    self.handles[self.outer_pid],
+                    expected_pid=self.outer_pid,
+                    expected_creation_time=self.start_time,
+                )
+                is not None
+            )
         before = _proc_stat_full(self.outer_pid)
         return bool(
             before is not None
@@ -111,6 +144,24 @@ class NativeLease:
 
     def observe(self, pid):
         _need(not self.released and self.leader_current(), "Native outer owner changed")
+        if IS_WINDOWS:
+            from packages.resources._win32_job import open_process_handle, verify_process_handle
+
+            if pid not in self.handles:
+                _need(len(self.handles) < MAX_OBSERVERS, "Native observer bound exceeded")
+                h = open_process_handle(pid)
+                _need(h is not None, "Native observer identity is unavailable")
+                self.handles[pid] = h
+            info = verify_process_handle(self.handles[pid], expected_pid=pid)
+            _need(info is not None, "Native observer binding changed")
+            _, ctime, exe_path = info
+            prev = self.observations.get(pid)
+            obs = (ctime, exe_path)
+            _need(prev is None or prev == obs, "Native process identity changed")
+            self.observations[pid] = obs
+            self.init_pid = self.outer_pid
+            _need(self.leader_current(), "Native outer owner changed during observation")
+            return [pid] if pid == self.outer_pid else [pid, self.outer_pid]
         chain = []
         for _ in range(MAX_ANCESTORS):
             before = _proc_stat_full(pid)
@@ -160,6 +211,166 @@ class NativeLease:
         raise ValueError("Native ancestry exceeds its depth bound")
 
     def check_socket(self):
+        if IS_WINDOWS:
+            import ctypes
+            from ctypes import wintypes
+
+            from core.platform.fs import has_reparse_point_ancestor
+            from core.platform.security import (
+                _sid_equal,
+                _well_known_sid_bytes,
+                current_user_sid,
+            )
+
+            _need(
+                not has_reparse_point_ancestor(self.socket_path.parent),
+                "Native socket parent contains a reparse point",
+            )
+            row = self.socket_path.lstat()
+            attrs = getattr(row, "st_file_attributes", 0)
+            _need(
+                not (attrs & 0x0010) and bool(attrs & 0x0400),
+                "Native socket is not a Windows AF_UNIX socket",
+            )
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            adv = ctypes.WinDLL("advapi32", use_last_error=True)
+            k32.CreateFileW.argtypes = [
+                wintypes.LPCWSTR,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                wintypes.HANDLE,
+            ]
+            k32.CreateFileW.restype = wintypes.HANDLE
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            k32.LocalFree.argtypes = [ctypes.c_void_p]
+            k32.LocalFree.restype = ctypes.c_void_p
+            k32.GetFileInformationByHandleEx.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+            ]
+            k32.GetFileInformationByHandleEx.restype = wintypes.BOOL
+            adv.GetSecurityInfo.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                wintypes.DWORD,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            adv.GetSecurityInfo.restype = wintypes.DWORD
+
+            class _TAG_INFO(ctypes.Structure):
+                _fields_ = [("FileAttributes", wintypes.DWORD), ("ReparseTag", wintypes.DWORD)]
+
+            class _ACL_SIZE_INFO(ctypes.Structure):
+                _fields_ = [
+                    ("AceCount", wintypes.DWORD),
+                    ("AclBytesInUse", wintypes.DWORD),
+                    ("AclBytesFree", wintypes.DWORD),
+                ]
+
+            class _ACE_HEADER(ctypes.Structure):
+                _fields_ = [
+                    ("AceType", wintypes.BYTE),
+                    ("AceFlags", wintypes.BYTE),
+                    ("AceSize", wintypes.WORD),
+                ]
+
+            adv.GetAclInformation.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                ctypes.c_int,
+            ]
+            adv.GetAclInformation.restype = wintypes.BOOL
+            adv.GetAce.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+            adv.GetAce.restype = wintypes.BOOL
+            adv.ConvertStringSidToSidW.argtypes = [
+                wintypes.LPCWSTR,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            adv.ConvertStringSidToSidW.restype = wintypes.BOOL
+
+            invalid = ctypes.c_void_p(-1).value
+            h = k32.CreateFileW(
+                str(self.socket_path),
+                0x00020000 | 0x0080,  # READ_CONTROL | FILE_READ_ATTRIBUTES
+                0x00000007,  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+                None,
+                3,  # OPEN_EXISTING
+                0x00200000,  # FILE_FLAG_OPEN_REPARSE_POINT
+                None,
+            )
+            _need(h is not None and h != invalid, "Native socket handle is unavailable")
+            sd = ctypes.c_void_p()
+            try:
+                tag_info = _TAG_INFO()
+                ok = k32.GetFileInformationByHandleEx(
+                    wintypes.HANDLE(h), 9, ctypes.byref(tag_info), ctypes.sizeof(tag_info)
+                )
+                _need(
+                    bool(ok)
+                    and not (tag_info.FileAttributes & 0x0010)
+                    and bool(tag_info.FileAttributes & 0x0400)
+                    and tag_info.ReparseTag == 0x80000023,
+                    "Native socket is not a Windows AF_UNIX socket",
+                )
+                owner_sid = ctypes.c_void_p()
+                dacl = ctypes.c_void_p()
+                rc = adv.GetSecurityInfo(
+                    wintypes.HANDLE(h),
+                    1,
+                    0x00000005,  # OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+                    ctypes.byref(owner_sid),
+                    None,
+                    ctypes.byref(dacl),
+                    None,
+                    ctypes.byref(sd),
+                )
+                _need(
+                    rc == 0 and bool(owner_sid.value) and _sid_equal(owner_sid, current_user_sid()),
+                    "Native socket is not owned by the current user",
+                )
+                _need(bool(dacl.value), "Native socket has a NULL DACL")
+                sz = _ACL_SIZE_INFO()
+                _need(
+                    bool(adv.GetAclInformation(dacl, ctypes.byref(sz), ctypes.sizeof(sz), 2)),
+                    "Native socket ACL inspection failed",
+                )
+                forbidden = ("S-1-1-0", "S-1-5-32-545", "S-1-5-11", "S-1-15-2-1", "S-1-15-2-2")
+                bad_sids = [_well_known_sid_bytes(sddl) for sddl in forbidden]
+                for idx in range(sz.AceCount):
+                    ace = ctypes.c_void_p()
+                    _need(
+                        bool(adv.GetAce(dacl, idx, ctypes.byref(ace))),
+                        "Native socket ACE read failed",
+                    )
+                    hdr = ctypes.cast(ace, ctypes.POINTER(_ACE_HEADER)).contents
+                    if hdr.AceType != 0:  # ignore deny ACEs; check allow ACEs
+                        continue
+                    ace_sid = ctypes.c_void_p(ace.value + 8)
+                    for bsid in bad_sids:
+                        _need(
+                            not _sid_equal(ace_sid, bsid),
+                            "Native socket grants access to an untrusted principal",
+                        )
+            finally:
+                if sd.value:
+                    k32.LocalFree(sd)
+                k32.CloseHandle(wintypes.HANDLE(h))
+
+            inode = row.st_dev, row.st_ino
+            _need(self.socket_inode in {None, inode}, "Native socket incarnation changed")
+            return inode
         row = self.socket_path.lstat()
         _need(
             stat.S_ISSOCK(row.st_mode) and row.st_uid == os.geteuid() and not row.st_mode & 0o077,
@@ -174,6 +385,26 @@ class NativeLease:
         _need(self.native_pid in {None, pid}, "Native peer incarnation changed")
         _need(pid != self.outer_pid, "Native process is the outer owner")
         chain = self.observe(pid)
+        if IS_WINDOWS:
+            from packages.resources._win32_job import (
+                verify_executable_sha256,
+                verify_process_handle,
+            )
+
+            info = verify_process_handle(self.handles[pid], expected_pid=pid)
+            _need(info is not None, "Native process handle invalid")
+            _, _, exe_path = info
+            inode = verify_executable_sha256(
+                exe_path, self.executable_pin["bytes"], self.executable_pin["sha256"]
+            )
+            if self.executable_inode is not None:
+                _need(inode == self.executable_inode, "Native executable incarnation changed")
+            _need(
+                self.observe(pid) == chain
+                and (socket_inode is None or self.check_socket() == socket_inode),
+                "Native process changed during verification",
+            )
+            return inode
         _need(
             self.init_pid is not None and self.init_pid != pid and self.init_pid in chain,
             "Native peer has no observed namespace init",
@@ -221,10 +452,13 @@ class NativeLease:
 
     def verify_peer(self, peer):
         before_inode = self.check_socket()
-        pid, uid, _ = struct.unpack(
-            "3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-        )
-        _need(uid == os.geteuid(), "Native peer UID changed")
+        if IS_WINDOWS:
+            pid = peer.peer_pid()
+        else:
+            pid, uid, _ = struct.unpack(
+                "3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            )
+            _need(uid == os.geteuid(), "Native peer UID changed")
         inode = self._native_executable(pid, socket_inode=before_inode)
         self.native_pid, self.executable_inode, self.socket_inode = pid, inode, before_inode
 
@@ -249,6 +483,16 @@ class NativeLease:
             "Native lease is not current",
         )
         _need(self.socket_inode == self.check_socket(), "Native ready socket changed")
+        if IS_WINDOWS:
+            from packages.resources._win32_job import verify_process_handle
+
+            for pid in (self.outer_pid, self.native_pid, self.init_pid):
+                _need(
+                    pid in self.handles
+                    and verify_process_handle(self.handles[pid], expected_pid=pid) is not None,
+                    "Native ready process identity changed",
+                )
+            return
         for pid in (self.outer_pid, self.native_pid, self.init_pid):
             _need(
                 pid in self.handles and _pidfd_pid(self.handles[pid]) == pid,
@@ -262,13 +506,44 @@ class NativeLease:
         )
         end = asyncio.get_running_loop().time() + timeout_s
         while True:
-            if self.handles and all(_pidfd_pid(fd) == -1 for fd in self.handles.values()):
-                return True
+            if IS_WINDOWS:
+                from packages.resources._win32_job import wait_process_handle
+
+                if self.handles and all(
+                    wait_process_handle(h, 0) is not None for h in self.handles.values()
+                ):
+                    return True
+            else:
+                if self.handles and all(_pidfd_pid(fd) == -1 for fd in self.handles.values()):
+                    return True
             if asyncio.get_running_loop().time() >= end:
                 return False
             await asyncio.sleep(0.01)
 
     def forget(self):
+        if IS_WINDOWS:
+            from packages.resources._win32_job import close_handle, wait_process_handle
+
+            _need(
+                self.handles
+                and all(wait_process_handle(h, 0) is not None for h in self.handles.values()),
+                "Cannot forget an unconfirmed native process",
+            )
+            try:
+                inode = self.check_socket()
+            except FileNotFoundError:
+                pass
+            else:
+                _need(
+                    self.socket_inode is not None and inode == self.socket_inode,
+                    "Cannot remove an unbound native socket",
+                )
+                self.socket_path.unlink()
+            for h in self.handles.values():
+                close_handle(h)
+            self.handles.clear()
+            self.released = True
+            return
         _need(
             self.handles and all(_pidfd_pid(fd) == -1 for fd in self.handles.values()),
             "Cannot forget an unconfirmed native process",

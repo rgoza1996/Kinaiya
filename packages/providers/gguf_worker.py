@@ -8,14 +8,20 @@ no fallback, no network, no credentials, no GPU grant.
 """
 
 import argparse
-import fcntl
+import hashlib
 import json
 import os
-import resource
 import shlex
+import shutil
 import stat
+import sys
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+
+IS_WINDOWS = sys.platform == "win32"
+if not IS_WINDOWS:
+    import fcntl
+    import resource
 
 PHASE_VERSION = 1
 PHASE_NAMES = ("preparing", "exec_pending", "pre_exec_failed")
@@ -181,6 +187,21 @@ def _identity(info):
 
 
 def _directory_bound(path, fd):
+    if IS_WINDOWS:
+        from core.platform.fs import file_identity, is_reparse_point, open_dir_nofollow
+        from core.platform.security import verify_owner_only
+
+        if is_reparse_point(path):
+            raise ValueError("Invalid GGUF private directory binding")
+        verify_owner_only(fd, is_dir=True, label=str(path))
+        opened_id = file_identity(fd)
+        check_fd = open_dir_nofollow(path)
+        try:
+            if file_identity(check_fd) != opened_id:
+                raise ValueError("Invalid GGUF private directory binding")
+        finally:
+            os.close(check_fd)
+        return
     current, opened = path.lstat(), os.fstat(fd)
     if (
         not stat.S_ISDIR(opened.st_mode)
@@ -198,6 +219,16 @@ def _open_private(path):
     path = Path(path)
     if not path.is_absolute() or any(c in str(path) for c in "\0\r\n"):
         raise ValueError("Invalid GGUF private directory")
+    if IS_WINDOWS:
+        from core.platform.fs import open_dir_nofollow
+
+        fd = open_dir_nofollow(path)
+        try:
+            _directory_bound(path, fd)
+            yield fd
+        finally:
+            os.close(fd)
+        return
     # O_NOFOLLOW protects the final component; canonical equality also rejects
     # intermediate links and '..'. Always close the descriptor on rejection.
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -230,7 +261,13 @@ def _receipt_binding(info):
 def _receipt_data(fd):
     os.lseek(fd, 0, os.SEEK_SET)
     info = os.fstat(fd)
-    if (
+    if IS_WINDOWS:
+        from core.platform.security import verify_owner_only
+
+        verify_owner_only(fd, is_dir=False, label="GGUF phase receipt")
+        if not stat.S_ISREG(info.st_mode) or not 1 <= info.st_size <= 1024:
+            raise ValueError("Invalid GGUF phase receipt metadata")
+    elif (
         not stat.S_ISREG(info.st_mode)
         or info.st_uid != os.geteuid()
         or stat.S_IMODE(info.st_mode) != 0o600
@@ -283,6 +320,53 @@ def record_phase(socket_dir, phase):
         separators=(",", ":"),
     ).encode("utf-8")
     path = Path(socket_dir)
+    if IS_WINDOWS:
+        from core.platform.fs import atomic_replace, file_identity, open_nofollow
+        from core.platform.security import harden_owner_only, verify_owner_only
+
+        phase_path = path / "phase.json"
+        with _open_private(path):
+            if phase == "preparing":
+                fd = open_nofollow(phase_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    harden_owner_only(fd, is_dir=False)
+                    _write_all(fd, raw)
+                    verify_owner_only(fd, is_dir=False, label=str(phase_path))
+                finally:
+                    os.close(fd)
+            else:
+                current = open_nofollow(phase_path, os.O_RDONLY, 0o600)
+                temp_path = path / f".phase.{os.getpid()}.tmp"
+                created = False
+                try:
+                    prior = _receipt_data(current)
+                    prior_id = file_identity(current)
+                    fd = open_nofollow(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    created = True
+                    try:
+                        harden_owner_only(fd, is_dir=False)
+                        _write_all(fd, raw)
+                        verify_owner_only(fd, is_dir=False, label=str(temp_path))
+                        if _receipt_binding(_receipt_data(current)) != _receipt_binding(prior):
+                            raise ValueError("GGUF phase receipt was replaced")
+                        chk = open_nofollow(phase_path, os.O_RDONLY, 0o600)
+                        try:
+                            if file_identity(chk) != prior_id:
+                                raise ValueError("GGUF phase receipt was replaced")
+                        finally:
+                            os.close(chk)
+                    finally:
+                        os.close(fd)
+                    os.close(current)
+                    current = None
+                    atomic_replace(temp_path, phase_path)
+                    created = False
+                finally:
+                    if current is not None:
+                        os.close(current)
+                    if created:
+                        temp_path.unlink(missing_ok=True)
+        return
     flags = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     with _open_private(path) as parent:
         if phase == "preparing":
@@ -351,11 +435,170 @@ class _Parser(argparse.ArgumentParser):
         raise ValueError("Invalid GGUF worker arguments")
 
 
+def _main_win32(args, socket_dir, workspace):
+    from core.platform import win32_sandbox as ws
+    from core.platform.fs import open_nofollow
+    from core.platform.security import ensure_owner_dir
+    from packages.providers.gguf_assets import load_manifest
+    from packages.resources._win32_job import (
+        assign_process_to_job,
+        close_handle,
+        create_job_object,
+        resume_and_close_thread,
+        set_process_affinity_count,
+        spawn_suspended_process,
+        terminate_job,
+        wait_process_handle,
+    )
+
+    ipc_dir = socket_dir / "ipc"
+    ensure_owner_dir(ipc_dir)
+    with _open_private(ipc_dir):
+        if list(ipc_dir.iterdir()):
+            raise ValueError("GGUF IPC directory must be empty")
+
+    record_phase(socket_dir, "preparing")
+    pending = False
+    staged_dir = socket_dir / "staged"
+    pinned_fds: list[int] = []
+    job_handle = proc_handle = thread_handle = None
+    try:
+        manifest = load_manifest(args.manifest, args.manifest_sha256, workspace)
+        ensure_owner_dir(staged_dir)
+        from core.platform.security import current_user_sid
+        from packages.providers.whistle_ipc import verify_sandbox_acl
+
+        profile_name = f"Kinaiya.PureSandbox.{ws.layout_id_for(socket_dir)}"
+        sid_bytes = ws._ensure_profile(profile_name, "Kinaiya GGUF PureSandbox")
+        ws._grant_sid_access(
+            staged_dir,
+            current_user_sid(),
+            0x001F01FF,
+            is_dir=True,
+            inherit=True,
+            fail_if_unwritable=True,
+        )
+        ws._grant_sid_access(
+            staged_dir, sid_bytes, ws._FILE_RX, is_dir=True, inherit=True, fail_if_unwritable=True
+        )
+        ws._grant_sid_access(
+            ipc_dir,
+            sid_bytes,
+            ws._FILE_RWX_DELETE_NO_DC,
+            is_dir=True,
+            inherit=True,
+            fail_if_unwritable=True,
+        )
+
+        staged_paths: dict[str, Path] = {}
+        for entry in manifest["assets"]:
+            guest = entry["guest"]
+            rel = guest.lstrip("/").replace("/", os.sep)
+            dst = staged_dir / rel
+            os.makedirs(dst.parent, exist_ok=True)
+            verify_sandbox_acl(
+                dst.parent, is_dir=True, allowed_sids=(sid_bytes,), label=str(dst.parent)
+            )
+            src_fd = open_nofollow(entry["path"], os.O_RDONLY, share_for_replace=True)
+            try:
+                dst_fd = open_nofollow(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    digest, count = hashlib.sha256(), 0
+                    while chunk := os.read(src_fd, 1024 * 1024):
+                        count += len(chunk)
+                        if count > entry["bytes"]:
+                            raise ValueError("GGUF asset changed during staging")
+                        digest.update(chunk)
+                        view = memoryview(chunk)
+                        while view:
+                            view = view[os.write(dst_fd, view) :]
+                    if count != entry["bytes"] or digest.hexdigest() != entry["sha256"]:
+                        raise ValueError("GGUF asset digest mismatch")
+                    os.fsync(dst_fd)
+                    verify_sandbox_acl(
+                        dst_fd, is_dir=False, allowed_sids=(sid_bytes,), label=str(dst)
+                    )
+                finally:
+                    os.close(dst_fd)
+            finally:
+                os.close(src_fd)
+            pinned_fds.append(open_nofollow(dst, os.O_RDONLY, share_for_replace=False))
+            staged_paths[guest] = dst
+
+        set_process_affinity_count(args.cpu_count)
+        native_args = _native_argv(manifest, args.ctx_size, args.max_new_tokens)
+        native_args[0] = str(staged_paths["/runtime/llama-server"])
+        model_idx = native_args.index("--model")
+        native_args[model_idx + 1] = str(staged_paths["/model.gguf"])
+        host_idx = native_args.index("--host")
+        native_args[host_idx + 1] = str(ipc_dir / "model.sock")
+
+        pending = True
+        record_phase(socket_dir, "exec_pending")
+
+        sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+        env = {
+            "PATH": f"{staged_dir / 'runtime'};{staged_dir / 'vendor'};{sys_root}\\System32;{sys_root}",
+            "SystemRoot": sys_root,
+            "LOCALAPPDATA": str(ipc_dir),
+            "TEMP": str(ipc_dir),
+            "TMP": str(ipc_dir),
+            "HF_HUB_OFFLINE": "1",
+            "TRANSFORMERS_OFFLINE": "1",
+        }
+        job_handle = create_job_object(
+            kill_on_close=True,
+            memory_bytes=args.memory_bytes,
+            active_process_limit=1,
+            ui_limit_all=True,
+        )
+        proc_handle, thread_handle, _, _ = spawn_suspended_process(
+            native_args,
+            cwd=ipc_dir,
+            env=env,
+            appcontainer_profile=profile_name,
+            appcontainer_ro_dirs=(staged_dir,),
+            appcontainer_rw_dirs=(ipc_dir,),
+        )
+        assign_process_to_job(job_handle, proc_handle)
+        resume_and_close_thread(thread_handle)
+        thread_handle = None
+        while True:
+            rc = wait_process_handle(proc_handle, 100)
+            if rc is not None:
+                if rc != 0:
+                    raise SystemExit(rc)
+                return
+    except BaseException:
+        if not pending:
+            try:
+                record_phase(socket_dir, "pre_exec_failed")
+            except Exception:
+                pass
+        if job_handle is not None:
+            terminate_job(job_handle, 1)
+        raise
+    finally:
+        if thread_handle is not None:
+            close_handle(thread_handle)
+        if proc_handle is not None:
+            close_handle(proc_handle)
+        if job_handle is not None:
+            close_handle(job_handle)
+        for pfd in pinned_fds:
+            try:
+                os.close(pfd)
+            except OSError:
+                pass
+        shutil.rmtree(staged_dir, ignore_errors=True)
+
+
 def _main(argv):
     from packages.providers.gguf_assets import load_manifest, outside_workspace
     from packages.providers.whistle_assets import sealed_asset
 
-    os.umask(0o077)
+    if not IS_WINDOWS:
+        os.umask(0o077)
     parser = _Parser(allow_abbrev=False)
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--manifest-sha256", required=True)
@@ -372,6 +615,9 @@ def _main(argv):
         raise ValueError("GGUF address-space limit must be 8..32 GiB")
     socket_dir, _ = _private_dir(args.socket_dir, "socket dir")
     outside_workspace(socket_dir, workspace)
+    if IS_WINDOWS:
+        _main_win32(args, socket_dir, workspace)
+        return
     with _open_private(socket_dir) as parent:
         try:
             os.mkdir("ipc", 0o700, dir_fd=parent)

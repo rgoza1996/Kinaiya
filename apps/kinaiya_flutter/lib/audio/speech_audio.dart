@@ -12,6 +12,7 @@ import 'vad_settings.dart';
 import 'incremental_pcm.dart';
 
 import 'speech_audio_stub.dart'
+    if (dart.library.io) 'speech_audio_windows.dart'
     if (dart.library.js_interop) 'speech_audio_web.dart'
     as impl;
 

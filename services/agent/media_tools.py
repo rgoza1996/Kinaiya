@@ -12,6 +12,7 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
+from core.platform.fs import file_identity, open_nofollow
 from packages.contracts.agent_media import (
     ConsultMediaRequest,
     MediaConsultationResult,
@@ -56,9 +57,10 @@ def _snapshot(policy, grant):
         if resolved != policy.workspace / Path(grant.source_path):
             raise MediaToolError("source_unavailable")
         with policy.scoped_parent(grant.source_path) as (parent, name, _):
-            descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            descriptor = open_nofollow(name, os.O_RDONLY, dir_fd=parent, share_for_replace=True)
             try:
                 before = os.fstat(descriptor)
+                id_before = file_identity(descriptor)
                 if not stat.S_ISREG(before.st_mode) or before.st_size != grant.source_bytes:
                     raise MediaToolError("source_changed")
                 chunks, size = [], 0
@@ -72,7 +74,11 @@ def _snapshot(policy, grant):
                         raise MediaToolError("source_changed")
                 after = os.fstat(descriptor)
                 policy.check_workspace()
-                if _identity(before) != _identity(after) or size != grant.source_bytes:
+                if (
+                    _identity(before) != _identity(after)
+                    or file_identity(descriptor) != id_before
+                    or size != grant.source_bytes
+                ):
                     raise MediaToolError("source_changed")
             finally:
                 os.close(descriptor)

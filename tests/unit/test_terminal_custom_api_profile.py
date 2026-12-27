@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import stat
+import sys
 from types import SimpleNamespace
 
 import pytest
 
+from core.platform.security import ensure_owner_dir, harden_owner_only, verify_owner_only
 from services.distribution import profile_form, wizard
 from services.distribution.profile_form import (
     ProfileFormCancelled,
@@ -48,7 +50,7 @@ def secrets(*values):
 def paths(tmp_path):
     data = tmp_path / "data"
     workspace = tmp_path / "workspace"
-    data.mkdir(mode=0o700)
+    ensure_owner_dir(data)
     workspace.mkdir()
     return SimpleNamespace(data=data, workspace=workspace, env=data / "custom_providers.env")
 
@@ -67,7 +69,10 @@ def test_zero_profiles_creates_one_profile_and_returns_stable_id(paths):
     assert profile["base_url"] == "http://127.0.0.1:1234/v1"
     assert profile["has_api_key"] is False
     assert "does not contact the provider" in tty.output
-    assert stat.S_IMODE(paths.env.stat().st_mode) == 0o600
+    if sys.platform == "win32":
+        verify_owner_only(paths.env)
+    else:
+        assert stat.S_IMODE(paths.env.stat().st_mode) == 0o600
 
 
 def test_masked_key_is_saved_but_never_printed(paths):
@@ -83,7 +88,7 @@ def test_masked_key_is_saved_but_never_printed(paths):
 
 def test_second_profile_with_duplicate_name_preserves_first_and_unrelated_lines(paths):
     paths.env.write_text("UNRELATED_SETTING=keep-me\n", encoding="utf-8")
-    paths.env.chmod(0o600)
+    harden_owner_only(paths.env)
     store = store_for(paths)
     run_add_custom_api(
         store, FakeTTY(["Gateway", "https://a.example/v1", "y"]), read_secret=secrets(SECRET)

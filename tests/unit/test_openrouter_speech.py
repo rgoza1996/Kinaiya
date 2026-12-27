@@ -7,6 +7,7 @@ Scripted transports keep these checks offline.
 
 import asyncio
 import base64
+import sys
 
 import httpx
 import pytest
@@ -14,6 +15,8 @@ import pytest
 import packages.providers.openrouter_speech as ors
 from packages.providers.speech import SpeechProviderError
 from packages.providers.text import ProviderCleanupError
+
+_BUDGET_PATH = r"C:\tmp\b.json" if sys.platform == "win32" else "/tmp/b.json"
 
 
 class FakeBudget:
@@ -113,7 +116,7 @@ def test_settings_minimal_defaults_and_no_provider_leak():
             "provider": "openrouter",
             "allow_cloud": True,
             "secret_ref": "openrouter",
-            "budget_path": "/tmp/b.json",
+            "budget_path": _BUDGET_PATH,
         }
     )
     assert "provider" not in out
@@ -121,7 +124,7 @@ def test_settings_minimal_defaults_and_no_provider_leak():
     assert out["voice"] == "af_heart"
     assert out["base_url"] == "https://openrouter.ai/api/v1"
     assert out["timeout_s"] == 120
-    assert out["budget_path"] == "/tmp/b.json"
+    assert out["budget_path"] == _BUDGET_PATH
     assert out["budget_limit_usd"] == 1.0
 
 
@@ -152,7 +155,7 @@ def test_settings_rejects_bad_choice(mutate):
         "provider": "openrouter",
         "allow_cloud": True,
         "secret_ref": "openrouter",
-        "budget_path": "/tmp/b.json",
+        "budget_path": _BUDGET_PATH,
     }
     mutate(choice)
     with pytest.raises(ValueError):
@@ -165,7 +168,7 @@ def test_settings_accepts_loopback_origin():
             "provider": "openrouter",
             "allow_cloud": True,
             "secret_ref": "openrouter",
-            "budget_path": "/tmp/b.json",
+            "budget_path": _BUDGET_PATH,
             "base_url": "http://127.0.0.1:8765/api/v1",
         }
     )
@@ -179,7 +182,7 @@ def test_credential_unavailable_without_key_file(monkeypatch):
         ors.OpenRouterTTSClient(
             allow_cloud=True,
             secret_ref="openrouter",
-            budget_path="/tmp/b.json",
+            budget_path=_BUDGET_PATH,
             transport=ScriptTransport(),
         )
 

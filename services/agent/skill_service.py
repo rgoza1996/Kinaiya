@@ -27,17 +27,27 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import fcntl
 import hashlib
 import json
 import os
 import re
 import stat as _stat
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from core.platform.fs import (
+    atomic_replace,
+    fsync_dir,
+    is_reparse_point,
+    open_dir_nofollow,
+    open_nofollow,
+    unlink_nofollow,
+)
+from core.platform.locking import lock_fd, unlock_fd
+from core.platform.security import harden_owner_only, verify_owner_only
 from packages.ecosystem.skills import (
     OWNER_AUTHORITY,
     RESOURCE_MAX_BYTES,
@@ -318,27 +328,37 @@ class SkillService:
     # -- lifetime lock -----------------------------------------------------
     @staticmethod
     def _take_lock(path: Path) -> int:
+        created = False
         try:
-            fd = os.open(
-                path,
-                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
-                0o600,
-            )
+            try:
+                fd = open_nofollow(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+                created = True
+            except FileExistsError:
+                fd = open_nofollow(path, os.O_RDWR, 0o600)
         except OSError as exc:
             raise _fail(
                 f"controller lock unavailable (must be a real file): {path}: {exc}"
             ) from None
         try:
+            if created:
+                harden_owner_only(fd, is_dir=False)
             st = os.fstat(fd)
-            if not _stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.geteuid():
+            if not _stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                 raise _fail(f"controller lock is not a regular file: {path}")
-            # Enforce owner-only access on our own control file.
+            if sys.platform != "win32":
+                if st.st_uid != os.geteuid():
+                    raise _fail(f"controller lock is not a regular file: {path}")
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError as exc:
+                    raise _fail(f"cannot secure controller lock: {exc}") from None
+            else:
+                try:
+                    verify_owner_only(fd, is_dir=False, label=str(path))
+                except OSError as exc:
+                    raise _fail(f"cannot secure controller lock: {exc}") from None
             try:
-                os.fchmod(fd, 0o600)
-            except OSError as exc:
-                raise _fail(f"cannot secure controller lock: {exc}") from None
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_fd(fd, exclusive=True, nonblocking=True)
             except OSError:
                 raise _fail(
                     "another skill controller already owns this root; refusing a second instance"
@@ -355,7 +375,7 @@ class SkillService:
         fd, self._lock_fd = getattr(self, "_lock_fd", -1), -1
         if fd is not None and fd >= 0:
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                unlock_fd(fd)
             except OSError:
                 pass
             try:
@@ -393,14 +413,14 @@ class SkillService:
             return {}
         except OSError as exc:
             raise _fail(f"skill scopes unreadable: {exc}") from None
-        if _stat.S_ISLNK(st.st_mode):
+        if is_reparse_point(self._scopes_path):
             raise _fail("skill scopes must not be a symlink")
         if not _stat.S_ISREG(st.st_mode):
             raise _fail("skill scopes is not a regular file")
         if st.st_size > _SCOPES_MAX_BYTES:
             raise _fail("skill scopes exceeds size limit")
         try:
-            fd = os.open(self._scopes_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fd = open_nofollow(self._scopes_path, os.O_RDONLY, share_for_replace=True)
         except OSError as exc:
             raise _fail(f"skill scopes unreadable: {exc}") from None
         try:
@@ -457,9 +477,7 @@ class SkillService:
         if len(payload) > _SCOPES_MAX_BYTES:
             raise _fail("skill scopes exceeds size limit")
         try:
-            root_fd = os.open(
-                self._root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-            )
+            root_fd = open_dir_nofollow(self._root)
         except OSError as exc:
             raise _fail(f"skill scopes write failed: {exc}") from None
         try:
@@ -467,15 +485,16 @@ class SkillService:
 
             name = f".scopes-{secrets.token_hex(16)}.tmp"
             try:
-                fd = os.open(
+                fd = open_nofollow(
                     name,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                     0o600,
                     dir_fd=root_fd,
                 )
             except OSError as exc:
                 raise _fail(f"skill scopes write failed: {exc}") from None
             try:
+                harden_owner_only(fd, is_dir=False)
                 view = memoryview(payload)
                 while view:
                     written = os.write(fd, view)
@@ -487,7 +506,7 @@ class SkillService:
                 except OSError:
                     pass
                 try:
-                    os.unlink(name, dir_fd=root_fd)
+                    unlink_nofollow(name, dir_fd=root_fd)
                 except OSError:
                     pass
                 raise _fail(f"skill scopes write failed: {exc}") from None
@@ -496,10 +515,10 @@ class SkillService:
             except OSError as exc:
                 raise _fail(f"skill scopes write failed: {exc}") from None
             try:
-                os.replace(name, _SCOPES_FILENAME, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+                atomic_replace(name, _SCOPES_FILENAME, src_dir_fd=root_fd, dst_dir_fd=root_fd)
             except OSError as exc:
                 try:
-                    os.unlink(name, dir_fd=root_fd)
+                    unlink_nofollow(name, dir_fd=root_fd)
                 except OSError:
                     pass
                 raise _fail(f"skill scopes write failed: {exc}") from None
@@ -521,21 +540,22 @@ class SkillService:
         """
         root_fd = _open_dir_fd(self._root, "skill root")
         try:
-            fd = os.open(
+            fd = open_nofollow(
                 _SCOPE_PENDING_FILENAME,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                 0o600,
                 dir_fd=root_fd,
             )
             try:
+                harden_owner_only(fd, is_dir=False)
                 os.fsync(fd)
             finally:
                 os.close(fd)
-            os.fsync(root_fd)
+            fsync_dir(root_fd)
             self._write_scopes()
-            os.fsync(root_fd)
-            os.unlink(_SCOPE_PENDING_FILENAME, dir_fd=root_fd)
-            os.fsync(root_fd)
+            fsync_dir(root_fd)
+            unlink_nofollow(_SCOPE_PENDING_FILENAME, dir_fd=root_fd)
+            fsync_dir(root_fd)
         except OSError as exc:
             raise _fail(f"Skill scope persistence failed: {exc}") from None
         finally:

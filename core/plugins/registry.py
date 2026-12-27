@@ -19,7 +19,6 @@ it for isolation, then recheck enabled/integrity before returning.
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import math
@@ -34,6 +33,14 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from core.platform.fs import (
+    has_reparse_point_ancestor,
+    is_reparse_point,
+    open_nofollow,
+)
+from core.platform.locking import lock_fd, unlock_fd
+from core.platform.security import ensure_owner_dir, harden_owner_only, verify_owner_only
+from core.platform.storage import atomic_write_private_bytes
 from core.plugins.errors import (
     PluginCandidateFailure,
     PluginIntegrityError,
@@ -78,21 +85,8 @@ def _canonical(obj: Any) -> bytes:
 
 
 def _atomic_write_json(path: Path, obj: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(obj, fh, indent=2, sort_keys=True, allow_nan=False)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    payload = (json.dumps(obj, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+    atomic_write_private_bytes(path, payload, mode=0o600)
 
 
 def _check_plugin_id(value: Any) -> str:
@@ -111,20 +105,18 @@ class PluginRegistry:
         raw_root = Path(root)
         if str(raw_root) in ("", "/"):
             raise PluginStateError(f"unsafe registry root: {raw_root!r}")
-        if raw_root.is_symlink():
+        if is_reparse_point(raw_root):
             raise PluginStateError(f"registry root is a symlink: {raw_root}")
-        if any(part.is_symlink() for part in [raw_root.absolute(), *raw_root.absolute().parents]):
+        if has_reparse_point_ancestor(raw_root):
             raise PluginStateError(f"registry root resolves via symlink: {raw_root}")
         try:
-            raw_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            ensure_owner_dir(raw_root)
         except OSError as exc:
             raise PluginStateError(f"registry root unusable: {exc}") from exc
-        if raw_root.is_symlink() or not raw_root.is_dir():
+        if is_reparse_point(raw_root) or not raw_root.is_dir():
             raise PluginStateError(f"registry root unsafe: {raw_root}")
         try:
-            if any(
-                part.is_symlink() for part in [raw_root.absolute(), *raw_root.absolute().parents]
-            ):
+            if has_reparse_point_ancestor(raw_root):
                 # Symlink component in the root path; fail closed.
                 raise PluginStateError(f"registry root resolves via symlink: {raw_root}")
         except OSError as exc:
@@ -142,7 +134,7 @@ class PluginRegistry:
         for pid, spath in suites.items():
             _check_plugin_id(pid)
             sp = Path(spath)
-            if sp.is_symlink():
+            if is_reparse_point(sp):
                 raise PluginStateError(f"suite path is a symlink: {pid}")
             if not sp.is_file():
                 raise PluginStateError(f"suite path not a regular file: {pid}")
@@ -154,22 +146,32 @@ class PluginRegistry:
             cleaned[pid] = sp
         self.suites = cleaned
         # Lock before inspecting or mutating durable state, including startup.
-        fd = os.open(self._lock_file, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        created_lock = False
         try:
+            fd = open_nofollow(self._lock_file, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            created_lock = True
+        except FileExistsError:
+            fd = open_nofollow(self._lock_file, os.O_RDWR, 0o600)
+        except OSError as exc:
+            raise PluginStateError("registry lock unavailable or already owned") from exc
+        try:
+            if created_lock:
+                harden_owner_only(fd, is_dir=False)
+            verify_owner_only(fd, is_dir=False, label="registry lock")
             info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o077:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise PluginStateError("unsafe registry lock")
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_fd(fd, exclusive=True, nonblocking=True)
         except (OSError, PluginStateError) as exc:
             os.close(fd)
             raise PluginStateError("registry lock unavailable or already owned") from exc
         self._lock_fd = fd
         try:
-            self._versions.mkdir(mode=0o700, parents=True, exist_ok=True)
-            self._reports.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if self._versions.is_symlink() or self._reports.is_symlink():
+            ensure_owner_dir(self._versions)
+            ensure_owner_dir(self._reports)
+            if is_reparse_point(self._versions) or is_reparse_point(self._reports):
                 raise PluginStateError("registry subdirectory is a symlink")
-            if self._active_file.is_symlink() or self._pins_file.is_symlink():
+            if is_reparse_point(self._active_file) or is_reparse_point(self._pins_file):
                 raise PluginStateError("registry state file is a symlink")
             retained = (
                 any(self._versions.iterdir())
@@ -197,7 +199,7 @@ class PluginRegistry:
             fd, self._lock_fd = self._lock_fd, None
         if fd is not None:
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                unlock_fd(fd)
             except OSError:
                 pass
             try:
@@ -213,10 +215,10 @@ class PluginRegistry:
         with self._thread:
             self._ensure_open()
             try:
-                if self._audit_file.exists() and not self._audit_file.is_symlink():
+                if self._audit_file.exists() and not is_reparse_point(self._audit_file):
                     if self._audit_file.stat().st_size > MAX_AUDIT_BYTES:
                         raise PluginStateError("audit bound exceeded; refusing state change")
-                elif self._audit_file.is_symlink():
+                elif is_reparse_point(self._audit_file):
                     raise PluginIntegrityError("audit file is a symlink")
             except OSError as exc:
                 raise PluginStateError(f"audit unavailable: {exc}") from exc
@@ -268,7 +270,7 @@ class PluginRegistry:
             "registered_at": time.time(),
         }
         if vdir.exists():
-            if vdir.is_symlink():
+            if is_reparse_point(vdir):
                 raise PluginIntegrityError("version directory is a symlink")
             _, stored = self._verified_source(version_id)
             if stored.get("source_sha256") != meta["source_sha256"]:
@@ -451,7 +453,7 @@ class PluginRegistry:
         ):
             raise PluginIntegrityError(f"malformed version ID: {version_id!r}")
         vdir = self._versions / version_id
-        if vdir.is_symlink():
+        if is_reparse_point(vdir):
             raise PluginIntegrityError(f"version directory is a symlink: {version_id}")
         if not vdir.is_dir():
             raise PluginIntegrityError(f"unknown version: {version_id}")
@@ -461,7 +463,7 @@ class PluginRegistry:
         vdir = self._version_dir(version_id)
         for name in ("source.py", "manifest.json", "meta.json"):
             entry = vdir / name
-            if entry.is_symlink():
+            if is_reparse_point(entry):
                 raise PluginIntegrityError(f"version file is a symlink: {name}")
             if not entry.is_file():
                 raise PluginIntegrityError(f"version file missing: {name}")
@@ -497,7 +499,7 @@ class PluginRegistry:
         return raw, meta
 
     def _read_active_doc(self) -> dict:
-        if self._active_file.is_symlink():
+        if is_reparse_point(self._active_file):
             raise PluginIntegrityError("activation file is a symlink")
         try:
             doc = json.loads(read_bytes(self._active_file, 262_144))
@@ -523,7 +525,7 @@ class PluginRegistry:
         return entry
 
     def _read_pins(self) -> dict[str, str]:
-        if self._pins_file.is_symlink():
+        if is_reparse_point(self._pins_file):
             raise PluginIntegrityError("pins file is a symlink")
         try:
             doc = json.loads(read_bytes(self._pins_file, 65_536))
@@ -579,7 +581,7 @@ class PluginRegistry:
         ):
             raise PluginPromotionError(f"malformed report ID: {report_id!r}")
         path = self._reports / f"{report_id}.json"
-        if path.is_symlink():
+        if is_reparse_point(path):
             raise PluginPromotionError("report is a symlink")
         try:
             doc = json.loads(read_bytes(path, 1_048_576))
@@ -918,7 +920,7 @@ class PluginRegistry:
                         f"version is history-required for rollback: {version_id}"
                     )
             vdir = self._version_dir(version_id)
-            if vdir.is_symlink():
+            if is_reparse_point(vdir):
                 raise PluginIntegrityError("version directory is a symlink")
             shutil.rmtree(vdir)
             if isinstance(entry, dict):

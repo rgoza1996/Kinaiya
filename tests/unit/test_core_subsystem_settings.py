@@ -4,12 +4,15 @@ import importlib
 import os
 import sqlite3
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
 import pytest
 from pydantic import ValidationError
 
+from core.platform.fs import UnsafePathError
+from core.platform.security import SecurityBoundaryError, ensure_owner_dir, harden_owner_only
 from packages.contracts.core_subsystems import (
     CoreSubsystemChange,
     CoreSubsystemSelection,
@@ -235,8 +238,9 @@ def test_corrupt_state_refuses_instead_of_defaulting(owner, table, column, value
 def test_existing_empty_or_unknown_store_is_preserved(tmp_path, implementation):
     workspace = tmp_path / "workspace"
     path = tmp_path / "private/core-subsystems.sqlite"
-    path.parent.mkdir(mode=0o700)
+    ensure_owner_dir(path.parent)
     path.touch(mode=0o600)
+    harden_owner_only(path)
     before = path.read_bytes()
     with pytest.raises(implementation.CoreSubsystemUnavailable):
         implementation.CoreSubsystemSettings(lambda: "agent", path=path, workspace=workspace)
@@ -246,18 +250,23 @@ def test_existing_empty_or_unknown_store_is_preserved(tmp_path, implementation):
     db.execute("CREATE TABLE foreign_state(x)")
     db.commit()
     db.close()
-    path.chmod(0o600)
+    harden_owner_only(path)
     before = path.read_bytes()
     with pytest.raises(implementation.CoreSubsystemUnavailable):
         implementation.CoreSubsystemSettings(lambda: "agent", path=path, workspace=workspace)
     assert path.read_bytes() == before
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows forbids renaming an open SQLite database handle",
+)
 def test_replaced_storage_identity_cannot_be_adopted(owner, tmp_path, implementation):
     instance, _ = owner
     path = tmp_path / "private/core-subsystems.sqlite"
     path.rename(path.with_suffix(".original"))
     path.touch(mode=0o600)
+    harden_owner_only(path)
     with pytest.raises(implementation.CoreSubsystemUnavailable):
         instance.snapshot()
 
@@ -265,12 +274,21 @@ def test_replaced_storage_identity_cannot_be_adopted(owner, tmp_path, implementa
 @pytest.mark.parametrize("kind", ["alias", "workspace", "public", "hardlink"])
 def test_storage_guards_reject_untrusted_locations(tmp_path, implementation, kind):
     private = tmp_path / "private"
-    private.mkdir(mode=0o700)
+    ensure_owner_dir(private)
     workspace = tmp_path / "workspace"
     workspace.mkdir(mode=0o700)
     path = private / "core-subsystems.sqlite"
     if kind == "alias":
-        path.symlink_to(private / "missing")
+        try:
+            path.symlink_to(private / "missing")
+        except OSError as exc:
+            if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
+                raise
+            import _winapi
+
+            junc = tmp_path / "junc_private"
+            _winapi.CreateJunction(str(private), str(junc))
+            path = junc / "core-subsystems.sqlite"
     elif kind == "workspace":
         path = workspace / "core-subsystems.sqlite"
     elif kind == "public":
@@ -278,8 +296,9 @@ def test_storage_guards_reject_untrusted_locations(tmp_path, implementation, kin
         path.chmod(0o644)
     else:
         path.touch(mode=0o600)
+        harden_owner_only(path)
         os.link(path, private / "other")
-    with pytest.raises(ValueError):
+    with pytest.raises((ValueError, UnsafePathError, SecurityBoundaryError)):
         implementation.CoreSubsystemSettings(lambda: "agent", path=path, workspace=workspace)
 
 
