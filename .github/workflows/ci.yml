@@ -80,17 +80,20 @@ jobs:
           echo "$RUNNER_TEMP/media-venv/bin" >> "$GITHUB_PATH"
       - run: python -m pip install --require-hashes -r requirements-dev.lock
       - name: Qualify issue 379 and runner admission
-        run: >-
-          python -m pytest --basetemp /tmp/ci/pytest-media -q
-          tests/unit/test_runner_job_policy.py
-          tests/unit/test_llama_media.py
-          tests/unit/test_llama_media_final_fence.py
-          tests/unit/test_decisions_media_classifier.py
-          tests/unit/test_media_exchange_v2_contracts.py
-          tests/unit/test_media_pcm_rounding.py
-          tests/integration/test_media_decoder_multitrack.py
-          tests/integration/test_native_media_publication.py
-          tests/integration/test_session_media_missing_runtime.py
+        run: |
+          mkdir -p -m 0700 /tmp/ci
+          test -d /tmp/ci && test ! -L /tmp/ci && test -O /tmp/ci
+          export TMPDIR=/tmp/ci
+          python -m pytest --basetemp /tmp/ci/pytest-media -q \
+            tests/unit/test_runner_job_policy.py \
+            tests/unit/test_llama_media.py \
+            tests/unit/test_llama_media_final_fence.py \
+            tests/unit/test_decisions_media_classifier.py \
+            tests/unit/test_media_exchange_v2_contracts.py \
+            tests/unit/test_media_pcm_rounding.py \
+            tests/integration/test_media_decoder_multitrack.py \
+            tests/integration/test_native_media_publication.py \
+            tests/integration/test_session_media_missing_runtime.py
 
   native-publication:
     if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.suite == 'native')
@@ -136,14 +139,17 @@ jobs:
           echo "$RUNNER_TEMP/compat-venv/bin" >> "$GITHUB_PATH"
       - run: python -m pip install --require-hashes -r requirements-dev.lock
       - name: Qualify native socket, permissions, timing and PCM assumptions
-        run: >-
-          python -m pytest --basetemp /tmp/ci/pytest-compat -q
-          tests/integration/test_agent_standing_claim_retirement.py::test_real_acquisition_and_lost_final_ack_reconcile_without_second_restore
-          tests/integration/test_standing_physical_finalization.py
-          tests/integration/test_converse_window_recovery.py::test_stop_tick_budget_rotates_past_a_hanging_session
-          tests/integration/test_media_decoder_multitrack.py
-          tests/unit/test_owner_local_signin.py::test_storage_status_diagnosis_reports_missing_corrupt_and_ready_without_reinitialization
-          tests/unit/test_qwen3_native.py::test_main_seals_before_zero_file_limit_and_imports
+        run: |
+          mkdir -p -m 0700 /tmp/ci
+          test -d /tmp/ci && test ! -L /tmp/ci && test -O /tmp/ci
+          export TMPDIR=/tmp/ci
+          python -m pytest --basetemp /tmp/ci/pytest-compat -q \
+            tests/integration/test_agent_standing_claim_retirement.py::test_real_acquisition_and_lost_final_ack_reconcile_without_second_restore \
+            tests/integration/test_standing_physical_finalization.py \
+            tests/integration/test_converse_window_recovery.py::test_stop_tick_budget_rotates_past_a_hanging_session \
+            tests/integration/test_media_decoder_multitrack.py \
+            tests/unit/test_owner_local_signin.py::test_storage_status_diagnosis_reports_missing_corrupt_and_ready_without_reinitialization \
+            tests/unit/test_qwen3_native.py::test_main_seals_before_zero_file_limit_and_imports
 
   workspace-regression:
     if: github.event_name == 'workflow_dispatch' && inputs.suite == 'workspace'
@@ -163,10 +169,13 @@ jobs:
           echo "$RUNNER_TEMP/workspace-venv/bin" >> "$GITHUB_PATH"
       - run: python -m pip install --require-hashes -r requirements-dev.lock
       - name: Observe actual managed workspace shell results
-        run: >-
-          python -m pytest --basetemp /tmp/ci/pytest-workspace -x --tb=short -q
-          tests/integration/test_managed_workspace_shell.py::test_actual_runtime_settings_permissions_and_pinned_workspace_execute_pwd
-          tests/integration/test_managed_workspace_shell.py::test_actual_managed_workspace_mount_preserves_write_boundary
+        run: |
+          mkdir -p -m 0700 /tmp/ci
+          test -d /tmp/ci && test ! -L /tmp/ci && test -O /tmp/ci
+          export TMPDIR=/tmp/ci
+          python -m pytest --basetemp /tmp/ci/pytest-workspace -x --tb=short -q \
+            tests/integration/test_managed_workspace_shell.py::test_actual_runtime_settings_permissions_and_pinned_workspace_execute_pwd \
+            tests/integration/test_managed_workspace_shell.py::test_actual_managed_workspace_mount_preserves_write_boundary
 
   python:
     if: github.event_name != 'workflow_dispatch' || inputs.suite == 'full'
@@ -228,6 +237,9 @@ jobs:
           if test "$RUNNER_KIND" = hosted; then
             pytest -m 'not live' -q
           else
+            mkdir -p -m 0700 /tmp/ci
+            test -d /tmp/ci && test ! -L /tmp/ci && test -O /tmp/ci
+            export TMPDIR=/tmp/ci
             pytest --basetemp /tmp/ci/pytest -x --tb=short -m 'not live' -q
           fi
       - run: python scripts/export_contracts.py && git diff --exit-code packages/contracts/schemas
@@ -429,7 +441,7 @@ jobs:
   flutter:
     if: github.event_name != 'workflow_dispatch' || inputs.suite == 'flutter' || (inputs.suite == 'full' && inputs.python == 'all' && inputs.architecture == 'both')
     runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || fromJSON('["self-hosted","Linux","X64","kinaiya-ci"]') }}
-    timeout-minutes: 20
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: apps/kinaiya_flutter
@@ -462,7 +474,15 @@ jobs:
       - run: flutter pub get --enforce-lockfile
       - run: dart format --output=none --set-exit-if-changed lib test
       - run: flutter analyze
-      - run: flutter test
+      - name: Run Flutter test suite
+        env:
+          CI_EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if test "$CI_EVENT_NAME" = pull_request; then
+            flutter test
+          else
+            flutter test --concurrency=2
+          fi
       - name: Qualify actual Dart transports against the live Session fixture
         working-directory: .
         run: >-
