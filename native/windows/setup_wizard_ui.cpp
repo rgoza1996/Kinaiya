@@ -2992,11 +2992,11 @@ LRESULT CALLBACK WizardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         if (st->quick_setup_flow) {
           st->quick_setup_flow = false;
           if (!st->release.ok) {
-            std::wstring msg = Utf8ToW(st->release.error);
+            std::wstring err_msg = Utf8ToW(st->release.error);
             if (st->opts.channel == "stable" && st->opts.bundle_dir.empty()) {
-              msg += L"\r\n\r\nTip: Switch to Nightly on the welcome screen or choose an Offline Bundle in Custom Installation.";
+              err_msg += L"\r\n\r\nTip: Switch to Nightly on the welcome screen or choose an Offline Bundle in Custom Installation.";
             }
-            ::MessageBoxW(st->hwnd, msg.c_str(),
+            ::MessageBoxW(st->hwnd, err_msg.c_str(),
                           L"Release Unavailable", MB_OK | MB_ICONWARNING);
             SwitchPage(st, WizardPage::kCustomInstallModal);
           } else {
@@ -3052,20 +3052,20 @@ LRESULT CALLBACK WizardWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         bool ok = false;
         std::string err;
       };
-      std::unique_ptr<StageResultMsg> msg(reinterpret_cast<StageResultMsg*>(lParam));
-      if (st != nullptr && msg) {
+      std::unique_ptr<StageResultMsg> stage_msg(reinterpret_cast<StageResultMsg*>(lParam));
+      if (st != nullptr && stage_msg) {
         st->busy = false;
-        st->staged_ok = msg->ok;
-        if (msg->ok) {
+        st->staged_ok = stage_msg->ok;
+        if (stage_msg->ok) {
           st->stage_percent = 100;
           st->stage_status_text = "Verification and runtime staging complete.";
           st->stage_log_text += "Stage 1 complete.\r\n";
           st->opts.installed_mode = true;
           BuildPage(st, false);
         } else {
-          st->stage_status_text = "Staging failed: " + msg->err;
+          st->stage_status_text = "Staging failed: " + stage_msg->err;
           BuildPage(st, false);
-          ::MessageBoxW(st->hwnd, Utf8ToW(msg->err).c_str(), L"Installation Failed",
+          ::MessageBoxW(st->hwnd, Utf8ToW(stage_msg->err).c_str(), L"Installation Failed",
                         MB_OK | MB_ICONERROR);
         }
       }

@@ -968,9 +968,10 @@ struct KinaiyaWasapiAudioEngine::Impl {
   // Events queue for pollBridgeEvents().
   std::vector<BridgeEvent> events;
 
-  // Topology watcher.
-  IMMDeviceEnumerator* watcher_enum = nullptr;
-  EndpointWatcher* watcher = nullptr;
+  // Topology watcher runs on a dedicated thread so CoInitializeEx stays alive
+  // for the entire lifetime of IMMDeviceEnumerator and EndpointWatcher.
+  HANDLE watcher_stop_event = nullptr;
+  std::thread watcher_thread;
   bool disposed = false;
 
   void PushEventLocked(BridgeEvent ev) {
@@ -1094,36 +1095,45 @@ KinaiyaWasapiAudioEngine::KinaiyaWasapiAudioEngine()
   impl_->capture_stop_event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
   impl_->playback_stop_event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
   impl_->playback_wake_event = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  impl_->watcher_stop_event = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
 
-  ScopedComInit com(COINIT_MULTITHREADED);
-  if (com.ok()) {
-    IMMDeviceEnumerator* enumerator = nullptr;
-    if (SUCCEEDED(::CoCreateInstance(kClsidMMDeviceEnumerator, nullptr,
-                                     CLSCTX_ALL, kIidIMMDeviceEnumerator,
-                                     reinterpret_cast<void**>(&enumerator))) &&
-        enumerator != nullptr) {
+  if (impl_->watcher_stop_event != nullptr) {
+    HANDLE stop_event = impl_->watcher_stop_event;
+    impl_->watcher_thread = std::thread([this, stop_event]() {
+      if (::WaitForSingleObject(stop_event, 0) == WAIT_OBJECT_0) return;
+      ScopedComInit com(COINIT_MULTITHREADED);
+      if (!com.ok()) return;
+      IMMDeviceEnumerator* enumerator = nullptr;
+      if (FAILED(::CoCreateInstance(kClsidMMDeviceEnumerator, nullptr,
+                                    CLSCTX_ALL, kIidIMMDeviceEnumerator,
+                                    reinterpret_cast<void**>(&enumerator))) ||
+          enumerator == nullptr) {
+        return;
+      }
       auto* watcher = new EndpointWatcher(this);
       if (SUCCEEDED(enumerator->RegisterEndpointNotificationCallback(watcher))) {
-        impl_->watcher_enum = enumerator;
-        impl_->watcher = watcher;
+        ::WaitForSingleObject(stop_event, INFINITE);
+        watcher->Detach();
+        enumerator->UnregisterEndpointNotificationCallback(watcher);
       } else {
-        watcher->Release();
-        enumerator->Release();
+        watcher->Detach();
       }
-    }
+      watcher->Release();
+      enumerator->Release();
+    });
   }
 }
 
 KinaiyaWasapiAudioEngine::~KinaiyaWasapiAudioEngine() {
   Dispose();
-  if (impl_->watcher_enum != nullptr && impl_->watcher != nullptr) {
-    ScopedComInit com(COINIT_MULTITHREADED);
-    impl_->watcher->Detach();
-    impl_->watcher_enum->UnregisterEndpointNotificationCallback(impl_->watcher);
-    impl_->watcher->Release();
-    impl_->watcher_enum->Release();
-    impl_->watcher = nullptr;
-    impl_->watcher_enum = nullptr;
+  if (impl_->watcher_stop_event != nullptr) {
+    ::SetEvent(impl_->watcher_stop_event);
+  }
+  if (impl_->watcher_thread.joinable()) {
+    impl_->watcher_thread.join();
+  }
+  if (impl_->watcher_stop_event != nullptr) {
+    ::CloseHandle(impl_->watcher_stop_event);
   }
   if (impl_->capture_stop_event != nullptr) {
     ::CloseHandle(impl_->capture_stop_event);
@@ -1241,6 +1251,7 @@ void KinaiyaWasapiAudioEngine::OnEndpointRemovedOrDisabled(
   bool stop_play = false;
   {
     std::unique_lock<std::mutex> lock(impl_->mu);
+    if (impl_->disposed) return;
     if (!impl_->selected_input_id.empty() &&
         impl_->selected_input_id == endpoint_id) {
       if (impl_->armed || impl_->recording_oneshot) {
@@ -2186,6 +2197,12 @@ void KinaiyaWasapiAudioEngine::Dispose() {
     std::lock_guard<std::mutex> lock(impl_->mu);
     if (impl_->disposed) return;
     impl_->disposed = true;
+  }
+  if (impl_->watcher_stop_event != nullptr) {
+    ::SetEvent(impl_->watcher_stop_event);
+  }
+  if (impl_->watcher_thread.joinable()) {
+    impl_->watcher_thread.join();
   }
   StopArmed();
   StopPlayback();

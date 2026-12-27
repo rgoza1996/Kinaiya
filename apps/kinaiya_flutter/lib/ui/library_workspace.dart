@@ -417,8 +417,7 @@ class _LibraryWorkspaceState extends State<LibraryWorkspace> {
                     ),
                     if (pending != null) ...[
                       const SizedBox(height: 12),
-                      if (pending.inFlight > 0)
-                        const LinearProgressIndicator(),
+                      if (pending.inFlight > 0) const LinearProgressIndicator(),
                       Text(pending.notice ?? 'Saving project change…'),
                       if (pending.notice != null)
                         Align(
@@ -515,9 +514,7 @@ class _LibraryWorkspaceState extends State<LibraryWorkspace> {
                     Align(
                       alignment: Alignment.centerLeft,
                       child: TextButton(
-                        onPressed: _loading
-                            ? null
-                            : () => _refresh(more: true),
+                        onPressed: _loading ? null : () => _refresh(more: true),
                         child: const Text('Load more records'),
                       ),
                     ),

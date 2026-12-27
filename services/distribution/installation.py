@@ -3153,7 +3153,10 @@ def _install_release(
         launch = generation / ("launch.cmd" if IS_WINDOWS else "launch")
         text = _launch_wrapper_text(layout, generation, source)
         launch.write_bytes(text.encode("utf-8"))
-        harden_owner_only(launch)
+        if IS_WINDOWS:
+            harden_owner_only(launch)
+        else:
+            launch.chmod(0o700)
 
         setup_sha256: str | None = None
         if setup_bytes is not None:

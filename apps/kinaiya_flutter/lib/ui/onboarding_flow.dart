@@ -77,6 +77,14 @@ class _OnboardingFlowState extends State<OnboardingFlow> {
     setState(() {});
   }
 
+  AudioInputSelection? get _inputAudio => widget.audio is AudioInputSelection
+      ? widget.audio as AudioInputSelection
+      : null;
+
+  AudioOutputSelection? get _outputAudio => widget.audio is AudioOutputSelection
+      ? widget.audio as AudioOutputSelection
+      : null;
+
   Future<void> _refreshAudioDevices() async {
     final audio = widget.audio;
     if (audio == null || _audioBusy) return;
@@ -85,11 +93,13 @@ class _OnboardingFlowState extends State<OnboardingFlow> {
       _audioNotice = null;
     });
     try {
-      final inputs = audio is AudioInputSelection
-          ? await audio.audioInputs()
+      final inputAudio = _inputAudio;
+      final outputAudio = _outputAudio;
+      final inputs = inputAudio != null
+          ? await inputAudio.audioInputs()
           : const <AudioInputDevice>[];
-      final outputs = audio is AudioOutputSelection
-          ? await audio.audioOutputs()
+      final outputs = outputAudio != null
+          ? await outputAudio.audioOutputs()
           : const <AudioOutputDevice>[];
       if (!mounted) return;
       setState(() {
@@ -109,8 +119,8 @@ class _OnboardingFlowState extends State<OnboardingFlow> {
   }
 
   Future<void> _selectInput(String id) async {
-    final audio = widget.audio;
-    if (audio is! AudioInputSelection || _audioBusy) return;
+    final audio = _inputAudio;
+    if (audio == null || _audioBusy) return;
     setState(() => _audioBusy = true);
     try {
       final status = await audio.selectAudioInput(id);
@@ -131,8 +141,8 @@ class _OnboardingFlowState extends State<OnboardingFlow> {
   }
 
   Future<void> _selectOutput(String id) async {
-    final audio = widget.audio;
-    if (audio is! AudioOutputSelection || _audioBusy) return;
+    final audio = _outputAudio;
+    if (audio == null || _audioBusy) return;
     setState(() => _audioBusy = true);
     try {
       final status = await audio.selectAudioOutput(id);
@@ -219,7 +229,7 @@ class _OnboardingFlowState extends State<OnboardingFlow> {
       borderRadius: BorderRadius.circular(KinaiyaDesign.radius),
       border: Border.all(color: borderColor ?? KinaiyaDesign.stroke),
     ),
-    child: child,
+    child: Material(type: MaterialType.transparency, child: child),
   );
 
   Widget _semanticBadge(
@@ -327,10 +337,7 @@ class _OnboardingFlowState extends State<OnboardingFlow> {
                         size: 36,
                       ),
                     ),
-                    HomeSpriteSheet(
-                      asset: _seatedAsset,
-                      animate: !motionOff,
-                    ),
+                    HomeSpriteSheet(asset: _seatedAsset, animate: !motionOff),
                   ],
                 ),
               ),
@@ -1391,7 +1398,10 @@ class _OnboardingFlowState extends State<OnboardingFlow> {
                     key: const ValueKey('onboarding-generate-pairing-code'),
                     onPressed: ctrl.issuingPairingCode || ctrl.busy
                         ? null
-                        : () => unawaited(ctrl.issuePhonePairingCode()),
+                        : () {
+                            setState(() => _phoneStepSkipped = false);
+                            unawaited(ctrl.issuePhonePairingCode());
+                          },
                     icon: const Icon(Icons.qr_code_2_outlined),
                     label: Text(
                       ctrl.issuingPairingCode
@@ -1404,9 +1414,7 @@ class _OnboardingFlowState extends State<OnboardingFlow> {
                     onPressed: ctrl.busy
                         ? null
                         : () => setState(() => _phoneStepSkipped = true),
-                    child: const Text(
-                      'Skip for now (pair anytime in Options)',
-                    ),
+                    child: const Text('Skip for now (pair anytime in Options)'),
                   ),
                 ],
               ),
@@ -1418,7 +1426,7 @@ class _OnboardingFlowState extends State<OnboardingFlow> {
                   text: ctrl.pairingCodeError!,
                 ),
               ],
-              if (code != null) ...[
+              if (!_phoneStepSkipped && code != null) ...[
                 const SizedBox(height: 12),
                 _moonlitSurface(
                   color: KinaiyaDesign.panel,

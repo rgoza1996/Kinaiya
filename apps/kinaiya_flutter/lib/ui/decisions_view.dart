@@ -388,8 +388,8 @@ class _DecisionsViewState extends State<DecisionsView> {
                                     (v) => DropdownMenuItem(
                                       value: v,
                                       child: Text(
-                                      v.isEmpty ? 'All outcomes' : v,
-                                    ),
+                                        v.isEmpty ? 'All outcomes' : v,
+                                      ),
                                     ),
                                   )
                                   .toList(),

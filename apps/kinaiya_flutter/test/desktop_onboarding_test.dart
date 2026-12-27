@@ -30,18 +30,15 @@ class _FakeHostBridge implements HostBridge {
     required this.installed,
     required this.configured,
     this.onboardingCompleted = false,
-    this.hostRunning = false,
-    this.ownedByDesktop = true,
-    this.externalOwner = false,
     this.startError,
   });
 
   bool installed;
   bool configured;
   bool onboardingCompleted;
-  bool hostRunning;
-  bool ownedByDesktop;
-  bool externalOwner;
+  bool hostRunning = false;
+  bool ownedByDesktop = true;
+  bool externalOwner = false;
   String? startError;
 
   final List<String> calls = <String>[];
@@ -189,125 +186,116 @@ void main() {
   });
 
   group('dev.kinaiya/host_bridge_v1 MethodChannel contract', () {
-    test(
-      'invokes inspectInstallation, startLocalHost, pairLocalDesktop, '
-      'completeOnboarding, and launchSetupWizard',
-      () async {
-        debugDefaultTargetPlatformOverride = TargetPlatform.windows;
-        final recorded = <MethodCall>[];
-        messenger.setMockMethodCallHandler(_hostBridgeChannel, (call) async {
-          recorded.add(call);
-          return switch (call.method) {
-            'inspectInstallation' => <String, Object?>{
-              'installed': true,
-              'configured': true,
-              'install_root': r'C:\Users\Alice\AppData\Local\Kinaiya\install',
-              'layout': <String, Object?>{
-                'install': r'C:\Users\Alice\AppData\Local\Kinaiya\install',
-                'data': r'C:\Users\Alice\AppData\Local\Kinaiya\data',
+    test('invokes inspectInstallation, startLocalHost, pairLocalDesktop, '
+        'completeOnboarding, and launchSetupWizard', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      final recorded = <MethodCall>[];
+      messenger.setMockMethodCallHandler(_hostBridgeChannel, (call) async {
+        recorded.add(call);
+        return switch (call.method) {
+          'inspectInstallation' => <String, Object?>{
+            'installed': true,
+            'configured': true,
+            'install_root': r'C:\Users\Alice\AppData\Local\Kinaiya\install',
+            'layout': <String, Object?>{
+              'install': r'C:\Users\Alice\AppData\Local\Kinaiya\install',
+              'data': r'C:\Users\Alice\AppData\Local\Kinaiya\data',
+            },
+            'generation': '0123456789abcdef0123456789abcdef',
+            'topology': <String, Object?>{
+              'agent': true,
+              'converse': false,
+              'decisions': false,
+              'mode': 'agent',
+            },
+            'ports': <String, Object?>{'session': 8760, 'agent': 8761},
+            'workspace': r'C:\Users\Alice\Kinaiya Workspace',
+            'providers': <String, Object?>{
+              'agent': <String, Object?>{
+                'kind': 'lmstudio',
+                'base_url': 'http://127.0.0.1:1234',
+                'model': 'qwen',
+                'allow_cloud': false,
               },
-              'generation': '0123456789abcdef0123456789abcdef',
-              'topology': <String, Object?>{
-                'agent': true,
-                'converse': false,
-                'decisions': false,
-                'mode': 'agent',
-              },
-              'ports': <String, Object?>{'session': 8760, 'agent': 8761},
-              'workspace': r'C:\Users\Alice\Kinaiya Workspace',
-              'providers': <String, Object?>{
-                'agent': <String, Object?>{
-                  'kind': 'lmstudio',
-                  'base_url': 'http://127.0.0.1:1234',
-                  'model': 'qwen',
-                  'allow_cloud': false,
-                },
-              },
-              'onboarding_completed': false,
             },
-            'localHostStatus' => <String, Object?>{
-              'running': false,
-              'owned_by_desktop': false,
-              'external_owner': false,
-              'ports_ready': <String, Object?>{
-                'session': false,
-                'agent': false,
-              },
-              'last_error': null,
-            },
-            'startLocalHost' => <String, Object?>{
-              'running': true,
-              'owned_by_desktop': true,
-              'external_owner': false,
-              'ports': <String, Object?>{'session': 8760, 'agent': 8761},
-            },
-            'pairLocalDesktop' => <String, Object?>{
-              'paired': true,
-              'device_id': 'dev-1',
-              'session_url': 'http://127.0.0.1:8760',
-              'agent_url': 'http://127.0.0.1:8761',
-              'converse_url': 'http://127.0.0.1:8762',
-              'decisions_url': null,
-            },
-            'issueOwnerPairingCode' => <String, Object?>{
-              'pairing_code': 'AB23-CD45',
-              'expires_at': 9999999999,
-              'session_url': 'http://127.0.0.1:8760',
-            },
-            'completeOnboarding' => <String, Object?>{'completed': true},
-            'launchSetupWizard' => <String, Object?>{'launched': true},
-            'stopLocalHost' => <String, Object?>{'stopped': true},
-            _ => null,
-          };
-        });
+            'onboarding_completed': false,
+          },
+          'localHostStatus' => <String, Object?>{
+            'running': false,
+            'owned_by_desktop': false,
+            'external_owner': false,
+            'ports_ready': <String, Object?>{'session': false, 'agent': false},
+            'last_error': null,
+          },
+          'startLocalHost' => <String, Object?>{
+            'running': true,
+            'owned_by_desktop': true,
+            'external_owner': false,
+            'ports': <String, Object?>{'session': 8760, 'agent': 8761},
+          },
+          'pairLocalDesktop' => <String, Object?>{
+            'paired': true,
+            'device_id': 'dev-1',
+            'session_url': 'http://127.0.0.1:8760',
+            'agent_url': 'http://127.0.0.1:8761',
+            'converse_url': 'http://127.0.0.1:8762',
+            'decisions_url': null,
+          },
+          'issueOwnerPairingCode' => <String, Object?>{
+            'pairing_code': 'AB23-CD45',
+            'expires_at': 9999999999,
+            'session_url': 'http://127.0.0.1:8760',
+          },
+          'completeOnboarding' => <String, Object?>{'completed': true},
+          'launchSetupWizard' => <String, Object?>{'launched': true},
+          'stopLocalHost' => <String, Object?>{'stopped': true},
+          _ => null,
+        };
+      });
 
-        const bridge = NativeHostBridge();
-        final info = await bridge.inspectInstallation();
-        expect(info.installed, isTrue);
-        expect(info.configured, isTrue);
-        expect(info.onboardingCompleted, isFalse);
-        expect(info.topology.mode, 'agent');
-        expect(info.ports.session, 8760);
-        expect(info.providers['agent']?.kind, 'lmstudio');
+      const bridge = NativeHostBridge();
+      final info = await bridge.inspectInstallation();
+      expect(info.installed, isTrue);
+      expect(info.configured, isTrue);
+      expect(info.onboardingCompleted, isFalse);
+      expect(info.topology.mode, 'agent');
+      expect(info.ports.session, 8760);
+      expect(info.providers['agent']?.kind, 'lmstudio');
 
-        final status = await bridge.localHostStatus();
-        expect(status.running, isFalse);
+      final status = await bridge.localHostStatus();
+      expect(status.running, isFalse);
 
-        final started = await bridge.startLocalHost(timeoutMs: 5000);
-        expect(started.running, isTrue);
-        expect(started.ownedByDesktop, isTrue);
-        expect(started.ports['session'], 8760);
+      final started = await bridge.startLocalHost(timeoutMs: 5000);
+      expect(started.running, isTrue);
+      expect(started.ownedByDesktop, isTrue);
+      expect(started.ports['session'], 8760);
 
-        final paired = await bridge.pairLocalDesktop();
-        expect(paired.paired, isTrue);
-        expect(paired.converseUrl, isNotEmpty);
+      final paired = await bridge.pairLocalDesktop();
+      expect(paired.paired, isTrue);
+      expect(paired.converseUrl, isNotEmpty);
 
-        final pairingCode = await bridge.issueOwnerPairingCode();
-        expect(pairingCode.pairingCode, 'AB23-CD45');
-        expect(pairingCode.sessionUrl, 'http://127.0.0.1:8760');
+      final pairingCode = await bridge.issueOwnerPairingCode();
+      expect(pairingCode.pairingCode, 'AB23-CD45');
+      expect(pairingCode.sessionUrl, 'http://127.0.0.1:8760');
 
-        expect(await bridge.completeOnboarding(true), isTrue);
-        expect(
-          await bridge.launchSetupWizard(mode: 'wizard', section: 'model'),
-          isTrue,
-        );
-        expect(await bridge.stopLocalHost(), isTrue);
+      expect(await bridge.completeOnboarding(true), isTrue);
+      expect(
+        await bridge.launchSetupWizard(mode: 'wizard', section: 'model'),
+        isTrue,
+      );
+      expect(await bridge.stopLocalHost(), isTrue);
 
-        expect(
-          recorded.map((c) => c.method),
-          <String>[
-            'inspectInstallation',
-            'localHostStatus',
-            'startLocalHost',
-            'pairLocalDesktop',
-            'issueOwnerPairingCode',
-            'completeOnboarding',
-            'launchSetupWizard',
-            'stopLocalHost',
-          ],
-        );
-      },
-    );
+      expect(recorded.map((c) => c.method), <String>[
+        'inspectInstallation',
+        'localHostStatus',
+        'startLocalHost',
+        'pairLocalDesktop',
+        'issueOwnerPairingCode',
+        'completeOnboarding',
+        'launchSetupWizard',
+        'stopLocalHost',
+      ]);
+    });
   });
 
   group('KinaiyaApp desktop onboarding coordination', () {
@@ -342,66 +330,61 @@ void main() {
       },
     );
 
-    testWidgets(
-      'unconfigured installation prompts to run setup wizard without '
-      'auto-arming mic',
-      (tester) async {
-        await tester.binding.setSurfaceSize(const Size(1280, 800));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
+    testWidgets('unconfigured installation prompts to run setup wizard without '
+        'auto-arming mic', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
 
-        final bridge = _FakeHostBridge(
-          installed: true,
-          configured: false,
-          onboardingCompleted: false,
-        );
-        final state = AppState()
-          ..connected = false
-          ..sessionAuthenticated = false;
-        final audio = StageAudio();
-        final presentation = PresentationController(
-          storage: NavigationStorage(),
-        );
-        await tester.runAsync(presentation.initialize);
+      final bridge = _FakeHostBridge(
+        installed: true,
+        configured: false,
+        onboardingCompleted: false,
+      );
+      final state = AppState()
+        ..connected = false
+        ..sessionAuthenticated = false;
+      final audio = StageAudio();
+      final presentation = PresentationController(storage: NavigationStorage());
+      await tester.runAsync(presentation.initialize);
 
-        await tester.pumpWidget(
-          KinaiyaApp(
-            state: state,
-            audio: audio,
-            presentation: presentation,
-            hostBridge: bridge,
-          ),
-        );
-        await routePump(tester);
+      await tester.pumpWidget(
+        KinaiyaApp(
+          state: state,
+          audio: audio,
+          presentation: presentation,
+          hostBridge: bridge,
+        ),
+      );
+      await routePump(tester);
 
-        expect(
-          find.byKey(const ValueKey('desktop-onboarding-overlay')),
-          findsOneWidget,
-        );
-        expect(
-          find.byKey(const ValueKey('onboarding-needs-setup')),
-          findsOneWidget,
-        );
-        expect(bridge.calls, contains('inspectInstallation'));
-        expect(bridge.calls, isNot(contains('pairLocalDesktop')));
+      expect(
+        find.byKey(const ValueKey('desktop-onboarding-overlay')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('onboarding-needs-setup')),
+        findsOneWidget,
+      );
+      expect(bridge.calls, contains('inspectInstallation'));
+      expect(bridge.calls, isNot(contains('pairLocalDesktop')));
 
-        final runWizardBtn = find.byKey(
-          const ValueKey('onboarding-run-setup-wizard'),
-        );
-        expect(runWizardBtn, findsOneWidget);
-        await tester.tap(runWizardBtn);
-        await routePump(tester);
-        expect(bridge.calls, contains('launchSetupWizard'));
+      final runWizardBtn = find.byKey(
+        const ValueKey('onboarding-run-setup-wizard'),
+      );
+      expect(runWizardBtn, findsOneWidget);
+      await tester.tap(runWizardBtn);
+      await routePump(tester);
+      expect(bridge.calls, contains('launchSetupWizard'));
 
-        // Zero automatic mic arming or recording
-        expect(audio.arms, 0);
-        expect(audio.recordStarts, 0);
-        expect(tester.takeException(), isNull);
+      // Zero automatic mic arming or recording
+      expect(audio.arms, 0);
+      expect(audio.recordStarts, 0);
+      expect(tester.takeException(), isNull);
 
-        await tester.pumpWidget(const SizedBox.shrink());
-        state.dispose();
-        presentation.dispose();
-      },
-    );
+      await tester.pumpWidget(const SizedBox.shrink());
+      state.dispose();
+      presentation.dispose();
+    });
 
     testWidgets(
       'configured installation runs startLocalHost + pairLocalDesktop and '

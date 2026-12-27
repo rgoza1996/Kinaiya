@@ -103,27 +103,34 @@ void TestDeviceCredentialDpapiAndAcls() {
                               nullptr, OPEN_EXISTING,
                               FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     CHECK(fh != INVALID_HANDLE_VALUE);
-    PSID owner_sid = nullptr;
-    PACL dacl = nullptr;
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    CHECK(::GetSecurityInfo(fh, SE_FILE_OBJECT,
-                            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                            &owner_sid, nullptr, &dacl, nullptr,
-                            &sd) == ERROR_SUCCESS);
-    SECURITY_DESCRIPTOR_CONTROL ctrl = 0;
-    DWORD rev = 0;
-    CHECK(::GetSecurityDescriptorControl(sd, &ctrl, &rev) == TRUE);
-    CHECK((ctrl & SE_DACL_PRESENT) != 0);
-    CHECK((ctrl & SE_DACL_PROTECTED) != 0);
-    std::vector<uint8_t> cur_sid;
-    CHECK(GetCurrentUserSidBytes(cur_sid));
-    CHECK(owner_sid != nullptr && ::EqualSid(owner_sid, cur_sid.data()));
-    ACL_SIZE_INFORMATION info{};
-    CHECK(dacl != nullptr &&
-          ::GetAclInformation(dacl, &info, sizeof(info), AclSizeInformation));
-    CHECK(info.AceCount == 1);
-    ::LocalFree(sd);
-    ::CloseHandle(fh);
+    if (fh != INVALID_HANDLE_VALUE) {
+      PSID owner_sid = nullptr;
+      PACL dacl = nullptr;
+      PSECURITY_DESCRIPTOR sd = nullptr;
+      CHECK(::GetSecurityInfo(fh, SE_FILE_OBJECT,
+                              OWNER_SECURITY_INFORMATION |
+                                  DACL_SECURITY_INFORMATION,
+                              &owner_sid, nullptr, &dacl, nullptr,
+                              &sd) == ERROR_SUCCESS);
+      if (sd != nullptr) {
+        SECURITY_DESCRIPTOR_CONTROL ctrl = 0;
+        DWORD rev = 0;
+        CHECK(::GetSecurityDescriptorControl(sd, &ctrl, &rev) == TRUE);
+        CHECK((ctrl & SE_DACL_PRESENT) != 0);
+        CHECK((ctrl & SE_DACL_PROTECTED) != 0);
+        std::vector<uint8_t> cur_sid;
+        CHECK(GetCurrentUserSidBytes(cur_sid));
+        CHECK(owner_sid != nullptr && !cur_sid.empty() &&
+              ::EqualSid(owner_sid, cur_sid.data()));
+        ACL_SIZE_INFORMATION info{};
+        CHECK(dacl != nullptr &&
+              ::GetAclInformation(dacl, &info, sizeof(info),
+                                  AclSizeInformation));
+        CHECK(info.AceCount == 1);
+        ::LocalFree(sd);
+      }
+      ::CloseHandle(fh);
+    }
   }
 
   {
@@ -896,17 +903,24 @@ void TestHostBridgeExternalAttachAndWizardSecurity() {
 }  // namespace
 
 int main() {
-  TestDeviceCredentialDpapiAndAcls();
-  TestPresentationStorage();
-  TestOfficialReleaseUrlValidation();
-  TestWavFramingAndResampling();
-  TestIncrementalPcmFifo();
-  TestPlaybackDrainStateMachine();
-  TestWasapiEngineSafetyInvariants();
-  TestHostBridgeLoopbackUrlValidation();
-  TestHostBridgeInspectionAndOnboardingAcl();
-  TestHostBridgeLoopbackPairingAndDpapi();
-  TestHostBridgeExternalAttachAndWizardSecurity();
+  auto run = [](const char* name, void (*fn)()) {
+    fn();
+    std::cout << "[PASS] " << name << "\n" << std::flush;
+  };
+  run("TestDeviceCredentialDpapiAndAcls", TestDeviceCredentialDpapiAndAcls);
+  run("TestPresentationStorage", TestPresentationStorage);
+  run("TestOfficialReleaseUrlValidation", TestOfficialReleaseUrlValidation);
+  run("TestWavFramingAndResampling", TestWavFramingAndResampling);
+  run("TestIncrementalPcmFifo", TestIncrementalPcmFifo);
+  run("TestPlaybackDrainStateMachine", TestPlaybackDrainStateMachine);
+  run("TestWasapiEngineSafetyInvariants", TestWasapiEngineSafetyInvariants);
+  run("TestHostBridgeLoopbackUrlValidation", TestHostBridgeLoopbackUrlValidation);
+  run("TestHostBridgeInspectionAndOnboardingAcl",
+      TestHostBridgeInspectionAndOnboardingAcl);
+  run("TestHostBridgeLoopbackPairingAndDpapi",
+      TestHostBridgeLoopbackPairingAndDpapi);
+  run("TestHostBridgeExternalAttachAndWizardSecurity",
+      TestHostBridgeExternalAttachAndWizardSecurity);
 
   if (g_failures != 0) {
     std::cerr << g_failures << " assertion(s) failed.\n";

@@ -548,8 +548,7 @@ class _OptionsWorkspaceState extends State<OptionsWorkspace> {
                                 _pageTitle,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: Theme.of(context).textTheme
-                                    .headlineSmall
+                                style: Theme.of(context).textTheme.headlineSmall
                                     ?.copyWith(fontWeight: FontWeight.w700),
                               ),
                             ),
@@ -573,8 +572,7 @@ class _OptionsWorkspaceState extends State<OptionsWorkspace> {
                       ),
                       if (_page != OptionsPage.overview)
                         _breadcrumbBar(wide: wide),
-                      if (_loading)
-                        const LinearProgressIndicator(minHeight: 2),
+                      if (_loading) const LinearProgressIndicator(minHeight: 2),
                       if (_notice != null)
                         Padding(
                           padding: const EdgeInsets.symmetric(
@@ -593,9 +591,9 @@ class _OptionsWorkspaceState extends State<OptionsWorkspace> {
                             vertical: 8,
                           ),
                           child: Semantics(
-                          liveRegion: true,
-                          child: Text(notice),
-                        ),
+                            liveRegion: true,
+                            child: Text(notice),
+                          ),
                         ),
                       if (_pending case final pending?)
                         Padding(
@@ -642,9 +640,9 @@ class _OptionsWorkspaceState extends State<OptionsWorkspace> {
                             vertical: 8,
                           ),
                           child: Semantics(
-                          liveRegion: true,
-                          child: Text(notice),
-                        ),
+                            liveRegion: true,
+                            child: Text(notice),
+                          ),
                         ),
                       if (_runtimePending case final pending?)
                         Padding(

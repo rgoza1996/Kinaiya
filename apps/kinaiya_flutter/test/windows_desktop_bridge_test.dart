@@ -31,19 +31,16 @@ void main() {
   });
 
   group('createSpeechAudio platform selection', () {
-    test(
-      'returns WindowsSpeechAudio on Windows and stub elsewhere',
-      () async {
-        final created = createSpeechAudio();
-        if (Platform.isWindows) {
-          expect(created, isA<WindowsSpeechAudio>());
-        } else {
-          expect(created, isNot(isA<WindowsSpeechAudio>()));
-          expect(await created.availableMic, isFalse);
-          expect(await created.availablePlayback, isFalse);
-        }
-      },
-    );
+    test('returns WindowsSpeechAudio on Windows and stub elsewhere', () async {
+      final created = createSpeechAudio();
+      if (Platform.isWindows) {
+        expect(created, isA<WindowsSpeechAudio>());
+      } else {
+        expect(created, isNot(isA<WindowsSpeechAudio>()));
+        expect(await created.availableMic, isFalse);
+        expect(await created.availablePlayback, isFalse);
+      }
+    });
   });
 
   group('dev.kinaiya/speech_audio_v1 (WindowsSpeechAudio)', () {
@@ -146,9 +143,7 @@ void main() {
                 'bytes': wavBytes,
               },
               'overflow' => <String, Object?>{'native_error': 'overflow'},
-              'unavailable' => <String, Object?>{
-                'native_error': 'unavailable',
-              },
+              'unavailable' => <String, Object?>{'native_error': 'unavailable'},
               _ => null,
             };
           }
@@ -177,69 +172,66 @@ void main() {
       },
     );
 
-    test(
-      'incrementalPcmState, waitIncrementalPcm, peek, and rotate',
-      () async {
-        debugDefaultTargetPlatformOverride = TargetPlatform.windows;
-        final pcmPayload = base64Encode(Uint8List(32)); // 16 samples * 2 bytes
-        messenger.setMockMethodCallHandler(_speechChannel, (call) async {
-          return switch (call.method) {
-            'incrementalPcmState' || 'waitIncrementalPcm' => <String, Object?>{
+    test('incrementalPcmState, waitIncrementalPcm, peek, and rotate', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      final pcmPayload = base64Encode(Uint8List(32)); // 16 samples * 2 bytes
+      messenger.setMockMethodCallHandler(_speechChannel, (call) async {
+        return switch (call.method) {
+          'incrementalPcmState' || 'waitIncrementalPcm' => <String, Object?>{
+            'capture_epoch': 2,
+            'sample_rate': 16000,
+            'buffered_samples': 16,
+            'received_samples': 16,
+            'sample_offset': 0,
+            'next_sequence': 1,
+            'active': true,
+            'fault': null,
+            'cleanup_pending': false,
+            'max_stream_samples': maxIncrementalPcmSamples,
+            'max_chunk_samples': maxIncrementalPcmChunkSamples,
+          },
+          'peekIncrementalPcm' => <String, Object?>{
+            'capture_epoch': 2,
+            'sequence': 1,
+            'sample_offset': 0,
+            'sample_count': 16,
+            'sample_rate': 16000,
+            'user_speaking': true,
+            'pcm16_base64': pcmPayload,
+          },
+          'rotateIncrementalPcm' => <String, Object?>{
+            'schema_version': '1.0',
+            'protocol': 'browser_pcm_segment_v1',
+            'original': <String, Object?>{
               'capture_epoch': 2,
-              'sample_rate': 16000,
-              'buffered_samples': 16,
-              'received_samples': 16,
-              'sample_offset': 0,
               'next_sequence': 1,
-              'active': true,
-              'fault': null,
-              'cleanup_pending': false,
-              'max_stream_samples': maxIncrementalPcmSamples,
-              'max_chunk_samples': maxIncrementalPcmChunkSamples,
-            },
-            'peekIncrementalPcm' => <String, Object?>{
-              'capture_epoch': 2,
-              'sequence': 1,
               'sample_offset': 0,
-              'sample_count': 16,
-              'sample_rate': 16000,
-              'user_speaking': true,
-              'pcm16_base64': pcmPayload,
             },
-            'rotateIncrementalPcm' => <String, Object?>{
-              'schema_version': '1.0',
-              'protocol': 'browser_pcm_segment_v1',
-              'original': <String, Object?>{
-                'capture_epoch': 2,
-                'next_sequence': 1,
-                'sample_offset': 0,
-              },
-              'capture_epoch': 3,
-            },
-            _ => null,
-          };
-        });
+            'capture_epoch': 3,
+          },
+          _ => null,
+        };
+      });
 
-        final audio = createWindowsSpeechAudioForTest() as WindowsSpeechAudio;
-        final state = await audio.incrementalPcmState();
-        expect(state.epoch, 2);
-        expect(state.bufferedSamples, 16);
-        expect(state.active, isTrue);
+      final audio = createWindowsSpeechAudioForTest() as WindowsSpeechAudio;
+      final state = await audio.incrementalPcmState();
+      expect(state.epoch, 2);
+      expect(state.bufferedSamples, 16);
+      expect(state.active, isTrue);
 
-        final waited = await audio.waitIncrementalPcm(2);
-        expect(waited.epoch, 2);
+      final waited = await audio.waitIncrementalPcm(2);
+      expect(waited.epoch, 2);
 
-        final packet = await audio.peekIncrementalPcm();
-        expect(packet, isNotNull);
-        expect(packet!.continues(state), isTrue);
-        expect(packet.userSpeaking, isTrue);
+      final packet = await audio.peekIncrementalPcm();
+      expect(packet, isNotNull);
+      expect(packet!.continues(state), isTrue);
+      expect(packet.userSpeaking, isTrue);
 
-        final boundary = IncrementalPcmBoundary.fromState(state);
-        final rotated = await audio.rotateIncrementalPcm(boundary);
-        expect(rotated.epoch, 3);
-        expect(rotated.original.matches(boundary), isTrue);
-      },
-    );
+      final boundary = IncrementalPcmBoundary.fromState(state);
+      final rotated = await audio.rotateIncrementalPcm(boundary);
+      expect(rotated.epoch, 3);
+      expect(rotated.original.matches(boundary), isTrue);
+    });
   });
 
   group('dev.kinaiya/device_credential_v1 (NativeDeviceStore)', () {
@@ -282,10 +274,13 @@ void main() {
 
         await store.clear();
         expect(await store.read(), isNull);
-        expect(
-          calls.map((c) => c.method),
-          <String>['read', 'write', 'read', 'clear', 'read'],
-        );
+        expect(calls.map((c) => c.method), <String>[
+          'read',
+          'write',
+          'read',
+          'clear',
+          'read',
+        ]);
       },
     );
   });

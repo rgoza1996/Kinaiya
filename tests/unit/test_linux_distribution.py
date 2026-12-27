@@ -120,6 +120,8 @@ def test_verified_install_switches_only_after_staged_validation(tmp_path):
     receipt = json.loads((seen[0] / "receipt.json").read_text())
     assert receipt["release"] == release
     assert "PYTHONPATH" in (seen[0] / "launch").read_text()
+    assert ((seen[0] / "launch").stat().st_mode & 0o777) == 0o700
+    assert ((layout.bin / "kinaiya").stat().st_mode & 0o777) == 0o700
 
 
 def test_installer_refuses_unrelated_install_and_path_launcher(tmp_path):

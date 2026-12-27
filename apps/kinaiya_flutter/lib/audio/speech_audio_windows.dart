@@ -106,9 +106,7 @@ class WindowsSpeechAudio
       if (raw == null) return null;
       final bytes = raw['bytes'];
       if (bytes is! List<int> || bytes.isEmpty) return null;
-      final mime = raw['mime'] is String
-          ? raw['mime']! as String
-          : 'audio/wav';
+      final mime = raw['mime'] is String ? raw['mime']! as String : 'audio/wav';
       final filename = raw['filename'] is String
           ? raw['filename']! as String
           : 'recording.wav';
@@ -239,10 +237,9 @@ class WindowsSpeechAudio
   @override
   Future<void> configureVad({required int endSilenceMs}) async {
     try {
-      await _channel.invokeMethod<void>(
-        'configureVad',
-        <String, Object?>{'endSilenceMs': endSilenceMs},
-      );
+      await _channel.invokeMethod<void>('configureVad', <String, Object?>{
+        'endSilenceMs': endSilenceMs,
+      });
     } on PlatformException {
       // Ignore unavailable VAD configuration.
     } on MissingPluginException {
@@ -351,9 +348,7 @@ class WindowsSpeechAudio
         : 'recording.wav';
     return RecordedAudio(
       mime,
-      _nativePcmEnabled
-          ? List<int>.unmodifiable(bytes)
-          : List<int>.from(bytes),
+      _nativePcmEnabled ? List<int>.unmodifiable(bytes) : List<int>.from(bytes),
       filename: filename,
     );
   }
