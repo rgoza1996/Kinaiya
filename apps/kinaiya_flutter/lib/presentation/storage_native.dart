@@ -65,7 +65,7 @@ class NativePresentationStorage implements PresentationStorage {
   // Share admission/order across controller instances in this isolate, including
   // validation before channel dispatch. A caller timeout does not release a
   // still-running native operation or allow an older write to overtake a new one.
-  static Future<void> _tail = Future<void>.value();
+  static Future<void>? _tail;
   static int _pending = 0;
 
   @override
@@ -77,7 +77,9 @@ class NativePresentationStorage implements PresentationStorage {
     }
     _pending++;
     final result = Completer<T>();
-    _tail = _tail.then((_) async {
+    final prev = _tail;
+    late final Future<void> current;
+    Future<void> run() async {
       try {
         result.complete(await operation());
       } catch (error) {
@@ -93,8 +95,14 @@ class NativePresentationStorage implements PresentationStorage {
         result.completeError(_failure(code));
       } finally {
         _pending--;
+        if (identical(_tail, current)) {
+          _tail = null;
+        }
       }
-    });
+    }
+
+    current = prev == null ? run() : prev.then((_) => run());
+    _tail = current;
     return result.future.timeout(
       _responseTimeout,
       onTimeout: () => throw _failure('presentation_unavailable'),

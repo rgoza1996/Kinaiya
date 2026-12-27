@@ -371,6 +371,40 @@ bool GrantAppContainerRx(const std::wstring& path, PSID ac_sid) {
   return ok;
 }
 
+bool GrantAppContainerRw(const std::wstring& path, PSID ac_sid) {
+  if (path.empty() || IsProtectedSystemTree(path)) return false;
+  AclMutexLock lock(path);
+
+  PACL old_dacl = nullptr;
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  DWORD rc = ::GetNamedSecurityInfoW(
+      const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+      nullptr, nullptr, &old_dacl, nullptr, &sd);
+  if (rc != ERROR_SUCCESS) return false;
+
+  EXPLICIT_ACCESS_W ea{};
+  ea.grfAccessPermissions =
+      FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
+  ea.grfAccessMode = GRANT_ACCESS;
+  ea.grfInheritance = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+  ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+  ea.Trustee.TrusteeType = TRUSTEE_IS_USER;
+  ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(ac_sid);
+
+  PACL new_dacl = nullptr;
+  DWORD rc2 = ::SetEntriesInAclW(1, &ea, old_dacl, &new_dacl);
+  bool ok = false;
+  if (rc2 == ERROR_SUCCESS && new_dacl != nullptr) {
+    ok = (::SetNamedSecurityInfoW(
+              const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
+              DACL_SECURITY_INFORMATION, nullptr, nullptr, new_dacl, nullptr) ==
+          ERROR_SUCCESS);
+    ::LocalFree(new_dacl);
+  }
+  if (sd != nullptr) ::LocalFree(sd);
+  return ok;
+}
+
 void RevokeAppContainerAccess(const std::wstring& path, PSID ac_sid) {
   if (path.empty()) return;
   AclMutexLock lock(path);
@@ -981,6 +1015,13 @@ bool RunStepAAppContainerProbe(const PythonCandidate& python,
     return false;
   }
 
+  if (!GrantAppContainerRw(work_dir, ac_sid)) {
+    cleanup();
+    error_out = "Failed granting AppContainer RW access to probe work_dir";
+    return false;
+  }
+  granted_paths.push_back(work_dir);
+
   if (GrantAppContainerRx(python.base_prefix, ac_sid)) {
     granted_paths.push_back(python.base_prefix);
   }
@@ -994,27 +1035,53 @@ bool RunStepAAppContainerProbe(const PythonCandidate& python,
   std::wstring sys_root = L"C:\\Windows";
   GetEnvWide(L"SystemRoot", sys_root);
   std::wstring py_dir = ParentDirOf(python.executable);
+  if (!py_dir.empty() &&
+      ToLowerWide(py_dir) != ToLowerWide(python.base_prefix) &&
+      ToLowerWide(py_dir) != ToLowerWide(python.prefix)) {
+    if (GrantAppContainerRx(py_dir, ac_sid)) {
+      granted_paths.push_back(py_dir);
+    }
+  }
 
   std::wstring env_block;
   env_block += L"KINAIYA_CANARY_PATH=" + canary_path + L'\0';
   env_block += L"LOCALAPPDATA=" + work_dir + L'\0';
-  env_block += L"PATH=" + py_dir + L'\0';
+  env_block += L"PATH=" + py_dir + L";" + sys_root + L"\\System32;" + sys_root + L'\0';
+  env_block += L"PYTHONDONTWRITEBYTECODE=1";
+  env_block.push_back(L'\0');
   env_block += L"PYTHONNOUSERSITE=1";
   env_block.push_back(L'\0');
   env_block += L"SYSTEMROOT=" + sys_root + L'\0';
   env_block += L"TEMP=" + work_dir + L'\0';
   env_block += L"TMP=" + work_dir + L'\0';
+  env_block += L"WINDIR=" + sys_root + L'\0';
   env_block.push_back(L'\0');
+
+  auto sanitize_diag = [](const std::string& raw) -> std::string {
+    std::string out = raw;
+    if (out.size() > 240) {
+      out = out.substr(out.size() - 240);
+    }
+    for (char& c : out) {
+      if (c == '\r' || c == '\n' || static_cast<unsigned char>(c) < 32) {
+        c = ' ';
+      }
+    }
+    return out;
+  };
 
   // 1. Positive no-op probe
   DWORD rc1 = 1;
   std::string out1;
-  if (!RunInAppContainer(ac_sid, python.executable,
-                         {L"-c", L"print('KINAIYA_AC_OK')"}, work_dir, env_block,
-                         rc1, out1) ||
-      rc1 != 0 || out1.find("KINAIYA_AC_OK") == std::string::npos) {
+  bool launched1 = RunInAppContainer(ac_sid, python.executable,
+                                     {L"-c", L"print('KINAIYA_AC_OK')"}, work_dir,
+                                     env_block, rc1, out1);
+  if (!launched1 || rc1 != 0 || out1.find("KINAIYA_AC_OK") == std::string::npos) {
     cleanup();
-    error_out = "Win32 AppContainer positive no-op probe failed";
+    error_out = "Win32 AppContainer positive no-op probe failed (launched=" +
+                std::string(launched1 ? "true" : "false") +
+                ", rc=" + std::to_string(rc1) +
+                ", out='" + sanitize_diag(out1) + "')";
     return false;
   }
 
@@ -1030,25 +1097,31 @@ bool RunStepAAppContainerProbe(const PythonCandidate& python,
       L"except PermissionError:\n"
       L"    print('DENIED')\n"
       L"    sys.exit(0)\n";
-  if (!RunInAppContainer(ac_sid, python.executable, {L"-c", canary_cmd},
-                         work_dir, env_block, rc2, out2) ||
-      rc2 != 0 || out2.find("DENIED") == std::string::npos ||
+  bool launched2 = RunInAppContainer(ac_sid, python.executable, {L"-c", canary_cmd},
+                                     work_dir, env_block, rc2, out2);
+  if (!launched2 || rc2 != 0 || out2.find("DENIED") == std::string::npos ||
       out2.find("ESCAPED") != std::string::npos) {
     cleanup();
-    error_out = "Win32 AppContainer negative canary read probe failed (sandbox escaped)";
+    error_out = "Win32 AppContainer negative canary read probe failed (launched=" +
+                std::string(launched2 ? "true" : "false") +
+                ", rc=" + std::to_string(rc2) +
+                ", out='" + sanitize_diag(out2) + "')";
     return false;
   }
 
   // 3. Negative network socket probe
   DWORD rc3 = 0;
   std::string out3;
-  if (!RunInAppContainer(
-          ac_sid, python.executable,
-          {L"-c", L"import socket; socket.create_connection(('127.0.0.1', 80), 1); print('ESCAPED')"},
-          work_dir, env_block, rc3, out3) ||
-      rc3 == 0 || out3.find("ESCAPED") != std::string::npos) {
+  bool launched3 = RunInAppContainer(
+      ac_sid, python.executable,
+      {L"-c", L"import socket; socket.create_connection(('127.0.0.1', 80), 1); print('ESCAPED')"},
+      work_dir, env_block, rc3, out3);
+  if (!launched3 || rc3 == 0 || out3.find("ESCAPED") != std::string::npos) {
     cleanup();
-    error_out = "Win32 AppContainer negative network socket probe failed (sandbox escaped)";
+    error_out = "Win32 AppContainer negative network socket probe failed (launched=" +
+                std::string(launched3 ? "true" : "false") +
+                ", rc=" + std::to_string(rc3) +
+                ", out='" + sanitize_diag(out3) + "')";
     return false;
   }
 

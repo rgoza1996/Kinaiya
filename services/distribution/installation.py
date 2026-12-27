@@ -2907,8 +2907,9 @@ def launcher_text(layout):
             "if not defined KINAIYA_GEN exit /b 1\r\n"
             "if not defined KINAIYA_SRC exit /b 1\r\n"
             'set "PYTHONPATH=%KINAIYA_SRC%"\r\n'
+            f'set "KINAIYA_SHIM={py_b64}"\r\n'
             '"%KINAIYA_GEN%\\runtime\\Scripts\\python.exe" -X utf8 '
-            f"-c \"import base64;exec(base64.b64decode('{py_b64}'))\" %*\r\n"
+            "-c \"import base64,os;exec(base64.b64decode(os.environ.pop('KINAIYA_SHIM')))\" %*\r\n"
             'set "KINAIYA_RC=%ERRORLEVEL%"\r\n'
             'if "%KINAIYA_RC%"=="0" if not exist "%KINAIYA_INSTALL_ROOT%\\current.json" '
             'if exist "%KINAIYA_INSTALL_ROOT%\\.uninstall-finalize.json" '

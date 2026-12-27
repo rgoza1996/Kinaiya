@@ -253,19 +253,30 @@ jobs:
           cache-dependency-path: requirements-dev.lock
       - run: python -m pip install --require-hashes -r requirements-dev.lock
       - run: python -m pip install --no-deps -e .
+      - name: Verify unprivileged Windows test runner token
+        shell: pwsh
+        run: |
+          $unprivTemp = Join-Path $env:RUNNER_TEMP ("u-" + "${{ matrix.python }}")
+          python scripts/ci/run_unprivileged_windows.py --work-temp $unprivTemp --verify-unprivileged
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify Win32 AppContainer/LPAC sandbox preflight
-        run: python -m core.platform.win32_sandbox --preflight-probe
+        shell: pwsh
+        run: |
+          $unprivTemp = Join-Path $env:RUNNER_TEMP ("u-" + "${{ matrix.python }}")
+          python scripts/ci/run_unprivileged_windows.py --work-temp $unprivTemp -- python -m core.platform.win32_sandbox --preflight-probe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - run: python -m ruff check .
       - run: python -m ruff format --check .
       - name: Build and test native Windows setup executables
         shell: pwsh
         run: |
           $setupBuildDir = Join-Path $env:RUNNER_TEMP ("kinaiya-win-setup-" + "${{ matrix.python }}")
+          $unprivTemp = Join-Path $env:RUNNER_TEMP ("u-" + "${{ matrix.python }}")
           cmake -S native/windows -B $setupBuildDir -DCMAKE_BUILD_TYPE=Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build $setupBuildDir --config Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ctest --test-dir $setupBuildDir -C Release --output-on-failure
+          python scripts/ci/run_unprivileged_windows.py --work-temp $unprivTemp -- ctest --test-dir $setupBuildDir -C Release --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $setupExe = @(
             (Join-Path $setupBuildDir "Release\kinaiya-setup.exe"),
@@ -278,7 +289,11 @@ jobs:
       - name: Run Windows unit, adversarial NTFS, sandbox escape, and lifecycle suite
         shell: pwsh
         run: |
-          python -m pytest -m "not live and not sandbox" -q `
+          $unprivTemp = Join-Path $env:RUNNER_TEMP ("u-" + "${{ matrix.python }}")
+          $basetemp = Join-Path $unprivTemp "pt"
+          $cachedir = Join-Path $unprivTemp "pc"
+          python scripts/ci/run_unprivileged_windows.py --work-temp $unprivTemp -- `
+            python -m pytest --basetemp $basetemp -o "cache_dir=$cachedir" -m "not live and not sandbox" -q `
             tests/contract `
             tests/unit/test_platform_console.py `
             tests/unit/test_platform_fs_adversarial.py `
@@ -313,12 +328,16 @@ jobs:
             tests/integration/test_windows_native_setup.py `
             tests/integration/test_windows_phase2_media.py `
             tests/integration/test_windows_sandbox_escape.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run Windows installer lifecycle qualification
         shell: pwsh
         run: |
-          $root = Join-Path $env:RUNNER_TEMP ("kinaiya-qualify-win-" + "${{ matrix.python }}")
-          $evidence = Join-Path $env:RUNNER_TEMP ("windows-install-evidence-" + "${{ matrix.python }}" + ".json")
-          python -m scripts.qualify_windows_install --root $root --evidence $evidence --setup-exe $env:KINAIYA_SETUP_EXE --require-native-setup
+          $unprivTemp = Join-Path $env:RUNNER_TEMP ("u-" + "${{ matrix.python }}")
+          $root = Join-Path $unprivTemp "q"
+          $evidence = Join-Path $unprivTemp "ev.json"
+          python scripts/ci/run_unprivileged_windows.py --work-temp $unprivTemp -- `
+            python -m scripts.qualify_windows_install --root $root --evidence $evidence --setup-exe $env:KINAIYA_SETUP_EXE --require-native-setup
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify contract schemas unchanged
         shell: pwsh
         run: |

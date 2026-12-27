@@ -15,6 +15,7 @@ import importlib
 import json
 import os
 import sys
+import tempfile
 import types
 
 
@@ -162,7 +163,14 @@ def main() -> int:
         ).split():
             importlib.import_module(name)
         module = types.ModuleType("candidate_selector")
-        devnull = os.open(os.devnull, os.O_WRONLY)
+        sink_file = None
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except PermissionError:
+            if sys.platform != "win32":
+                raise
+            sink_file = tempfile.TemporaryFile(mode="w+b", dir=os.getcwd())
+            devnull = sink_file.fileno()
         os.dup2(devnull, 1)
         os.dup2(devnull, 2)
         try:
@@ -175,7 +183,10 @@ def main() -> int:
         finally:
             os.dup2(saved_out, 1)
             os.dup2(saved_err, 2)
-            os.close(devnull)
+            if sink_file is not None:
+                sink_file.close()
+            else:
+                os.close(devnull)
         if not isinstance(result, list) or not all(isinstance(i, str) for i in result):
             raise RuntimeError("select_context must return list[str]")
         emit({"ids": result})

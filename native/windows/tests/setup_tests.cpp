@@ -503,7 +503,11 @@ void TestPreflightAndLayoutSecurity() {
     std::string py_err;
     CHECK(DiscoverQualifiedPython(L"", py, py_err));
     std::string probe_err;
-    CHECK(RunStepAAppContainerProbe(py, probe_err));
+    const bool probe_ok = RunStepAAppContainerProbe(py, probe_err);
+    if (!probe_ok) {
+      std::cerr << "Step A AppContainer probe diagnostic: " << probe_err << "\n";
+    }
+    CHECK(probe_ok);
   }
 }
 
